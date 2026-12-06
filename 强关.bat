@@ -11,11 +11,13 @@ echo.
 
 echo [1/3] 先按 pid 正常停一次 ...
 SeewoAutoReply.exe --stop >nul 2>&1
+chcp 936 >nul
 echo.
 
 echo [2/3] 清理残留进程 ...
 taskkill /F /IM SeewoAutoReply.exe >nul 2>&1
 taskkill /F /IM SeewoStudentSender.exe >nul 2>&1
+chcp 936 >nul
 echo 已清理。
 echo.
 

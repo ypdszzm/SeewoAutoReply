@@ -21,11 +21,13 @@ if not exist "SeewoAutoReply.exe" (
 
 echo [0/5] 结束本账号可能残留的旧进程（不影响其它账号）...
 SeewoAutoReply.exe %PROF_ARG% --stop
+chcp 936 >nul
 ping -n 3 127.0.0.1 >nul
 
 echo.
 echo [1/5] 自检（cookie / 留言接口 / DeepSeek / 时间）...
 SeewoAutoReply.exe %PROF_ARG% --doctor > doctor.txt 2>&1
+chcp 936 >nul
 set DOCTOR_RC=%errorlevel%
 type doctor.txt
 if not "%DOCTOR_RC%"=="0" (
@@ -52,6 +54,7 @@ if errorlevel 1 (
 echo.
 echo [3/5] 注册开机自启（当前用户，指向看门狗）
 SeewoAutoReply.exe %PROF_ARG% --install-autostart
+chcp 936 >nul
 
 echo.
 echo [4/5] 启动看门狗（工作进程崩溃会自动重启）

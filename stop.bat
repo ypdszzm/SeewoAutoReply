@@ -9,6 +9,7 @@ if "%PROFILE%"=="" set PROFILE=default
 
 echo 正在停止账号 %PROFILE% ...
 SeewoAutoReply.exe %PROF_ARG% --stop
+chcp 936 >nul
 echo.
 echo 停止其他账号可执行:  stop.bat 账号名
 pause

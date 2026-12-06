@@ -170,13 +170,13 @@ def run_check(cfg: dict, base: Path | None = None) -> list[str]:
 # 图形界面
 # --------------------------------------------------------------------------- #
 class App:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, base: Path | None = None) -> None:
         self.root = root
-        self.base = APP_DIR
+        self.base = base or APP_DIR
         self.cfg = load_cfg(self.base)
         self.ui_q: "queue.Queue[tuple[str, str]]" = queue.Queue()
 
-        root.title("SeewoAutoReply 配置向导")
+        root.title("SeewoAutoReply 配置向导" + ("" if self.base == APP_DIR else f" · {self.base.name}"))
         root.geometry("760x640")
         root.minsize(680, 560)
 
@@ -259,7 +259,7 @@ class App:
         ttk.Label(row4, text="思考强度").pack(side="left")
         self.var_thinking = tk.StringVar()
         ttk.Combobox(row4, textvariable=self.var_thinking, width=10, state="readonly",
-                     values=["off", "low", "medium", "high"]).pack(side="left", padx=(4, 14))
+                     values=["off", "low", "medium", "high", "max"]).pack(side="left", padx=(4, 14))
         self.var_proxy = tk.BooleanVar(value=False)
         ttk.Checkbutton(row4, text="走系统代理（本机开了 Clash 等才勾）",
                         variable=self.var_proxy).pack(side="left")
@@ -439,21 +439,43 @@ class App:
         self.txt_log.configure(state="disabled")
 
 
+def parse_profile(argv: list[str]) -> str:
+    """从命令行取 --profile 名字；没有就返回空串（=默认账号）。"""
+    if "--profile" in argv:
+        i = argv.index("--profile")
+        if i + 1 < len(argv):
+            return argv[i + 1].strip()
+    return ""
+
+
 def main() -> int:
     M.enable_system_trust_store()
+    profile = parse_profile(sys.argv)
+    try:
+        base = M.app_dir(profile) if profile else APP_DIR
+    except ValueError as e:
+        print(f"--profile 不合法：{e}")
+        return 2
+
     if "--check" in sys.argv:
-        cfg = load_cfg(APP_DIR)
+        cfg = load_cfg(base)
         ok = True
-        for line in run_check(cfg, APP_DIR):
-            print(line)
+        for line in run_check(cfg, base):
+            try:
+                print(line)
+            except UnicodeEncodeError:
+                # GBK 控制台打不出 ✔ / ✘，退化成 ASCII
+                print(line.encode("gbk", "replace").decode("gbk", "replace"))
             ok = ok and line.startswith("✔")
         return 0 if ok else 1
+    if profile:
+        print(f"配置账号：{profile}｜目录：{base}")
     root = tk.Tk()
     try:
         root.iconbitmap(default="")      # 没有图标也不报错
     except Exception:      # noqa: BLE001
         pass
-    App(root)
+    App(root, base)
     root.mainloop()
     return 0
 

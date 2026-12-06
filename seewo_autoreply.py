@@ -34,6 +34,7 @@ r"""
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import ctypes
 import hashlib
@@ -61,7 +62,7 @@ import requests
 # 常量
 # --------------------------------------------------------------------------- #
 APP_NAME = "SeewoAutoReply"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 API_HOST = "https://m-campus.seewo.com"
 API_PATH = "/class/apis.json"
@@ -261,13 +262,14 @@ DEFAULT_UA = (
     "NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF "
     "WindowsWechat(0x63090a13) UnifiedPCWindowsWechat(0xf254200c) XWEB/26073"
 )
-DEFAULT_REFERER = "https://servicewechat.com/wx8fdf1039b3280099/78/page-frame.html"
+DEFAULT_REFERER = "https://servicewechat.com/wx8fdf1039b3280099/76/page-frame.html"
 DEFAULT_COOKIE = (
     "x-auth-appCode=seewo-campus-mobile-miniprogram-app; "
     "connect.magick=<抓包复制这一段>; "
+    ""
     "x-auth-token=<抓包复制这一段>; "
-    "x-auth-schoolUid=<你的 schoolUid>; "
-    "x-org-uid=<你的 orgUid>; "
+    "x-auth-schoolUid=<抓包复制这一段>; "
+    "x-org-uid=<抓包复制这一段>; "
     "x-auth-userType=parents"
 )
 
@@ -319,7 +321,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "deepseek_max_tokens": 0,     # 0 = 不传 max_tokens，不限制生成长度
     "system_prompt": "",          # 留空时按 persona_mode 选择猫娘或普通提示词；非空则优先使用此自定义值
     "persona_mode": "catgirl",    # catgirl=猫娘(Setsuna/Nano) / normal=普通模式（可通过 #猫娘 / #普通 / #切换 指令切换）
-    "catgirl_prompt_file": "",      # 可选：填你自己的提示词文件名，留空用内置人设  # 猫娘提示词文件（不存在则用内置完整版）
+    "catgirl_prompt_file": "Setsuna-Chinese.md",  # 猫娘提示词文件（不存在则用内置完整版）
     "normal_prompt": "",          # 普通模式提示词（留空则无特定人设）
     "inject_time": True,          # 是否在 prompt 中自动注入当前实时时间
     "user_prompt_template": "{content}",   # 原样透传；想加前后缀就改这里（支持 {content} / {time} 占位）
@@ -448,7 +450,7 @@ WEB_SEARCH_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "send_image",
             "description": (
-                "从网上搜索一张图片并直接发送到对方的希沃班牌。"
+                "从网上搜索一张图片并发给对方。"
                 "仅当对方明确想看图片、照片、漫画、截图、示意图时才调用；"
                 "一次只发一张，不要连续发。"
             ),
@@ -3892,6 +3894,25 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_OLD_CONSOLE_CP: Optional[Tuple[int, int]] = None
+
+
+def _restore_console_cp() -> None:
+    """把控制台代码页还原成程序启动前的值（不改的话，退出后 .bat 的中文会乱码）。"""
+    if os.name != "nt" or not _OLD_CONSOLE_CP:
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        in_cp, out_cp = _OLD_CONSOLE_CP
+        if in_cp:
+            kernel32.SetConsoleCP(in_cp)
+        if out_cp:
+            kernel32.SetConsoleOutputCP(out_cp)
+    except Exception:
+        pass
+
+
 def _alloc_console(title: str = "") -> bool:
     """确保 exe 拥有控制台窗口并设置为 UTF-8 编码（双击时能看到实时日志）。"""
     if os.name != "nt":
@@ -3904,6 +3925,15 @@ def _alloc_console(title: str = "") -> bool:
         if not has_win:
             if not kernel32.AllocConsole():
                 return False
+        # 记住原代码页，退出时还原，避免把调用它的 .bat 的中文输出搞乱
+        global _OLD_CONSOLE_CP
+        if _OLD_CONSOLE_CP is None:
+            try:
+                _OLD_CONSOLE_CP = (int(kernel32.GetConsoleCP()),
+                                   int(kernel32.GetConsoleOutputCP()))
+            except Exception:
+                _OLD_CONSOLE_CP = (0, 0)
+            atexit.register(_restore_console_cp)
         kernel32.SetConsoleOutputCP(65001)
         kernel32.SetConsoleCP(65001)
         # 保留“快速编辑”（可以拖选文字复制）；选字期间日志会自动跳过，不会再卡死进程
