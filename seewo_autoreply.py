@@ -51,6 +51,7 @@ import time
 import traceback
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html import unescape as html_unescape
 from pathlib import Path
@@ -62,7 +63,7 @@ import requests
 # 常量
 # --------------------------------------------------------------------------- #
 APP_NAME = "SeewoAutoReply"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 API_HOST = "https://m-campus.seewo.com"
 API_PATH = "/class/apis.json"
@@ -266,7 +267,6 @@ DEFAULT_REFERER = "https://servicewechat.com/wx8fdf1039b3280099/76/page-frame.ht
 DEFAULT_COOKIE = (
     "x-auth-appCode=seewo-campus-mobile-miniprogram-app; "
     "connect.magick=<抓包复制这一段>; "
-    ""
     "x-auth-token=<抓包复制这一段>; "
     "x-auth-schoolUid=<抓包复制这一段>; "
     "x-org-uid=<抓包复制这一段>; "
@@ -344,6 +344,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "image_note_type": 4,          # 图片留言的 type（抓包确认是 4）
     "seewo_app_id": 32475,         # 图片留言必须带的小程序 appId
     "image_max_bytes": 8388608,    # 单张图片大小上限（8MB）
+    "tavily_api_key": "",          # Tavily 兜底搜图（留空=不启用，bilibili/Bing 都没结果时才用）
+    "image_search_rounds": 3,      # 【旧】轮次含义已改为图源数量，保留兼容
+    "image_rounds_per_source": 3,  # 每个图源最多翻几页
+    "image_review_concurrency": 5, # 每页几张图同时审查
+    "image_min_score": 65,         # 低于这个分数不发（0~100）
+    "image_review_scale": 0.70,    # 送审前缩到原尺寸的 70%（面积约 50%）
+    "image_review_quality": 90,    # 送审图 JPEG 质量（1~100）
+    "image_review_max_edge": 1600, # 长边上限，避免超大图仍很大（0=不限）
+    "image_review_min_edge": 480,  # 长边下限，太小会看不清（0=不限）
 
     # ---------- 对话上下文 ----------
     "context_enabled": True,      # 是否把对话历史带给 AI（让它记得聊过什么）
@@ -451,18 +460,21 @@ WEB_SEARCH_TOOLS: List[Dict[str, Any]] = [
             "name": "send_image",
             "description": (
                 "从网上搜索一张图片并发给对方。"
-                "仅当对方明确想看图片、照片、漫画、截图、示意图时才调用；"
-                "一次只发一张，不要连续发。"
+                "请一次给 1~3 个不同角度的关键词（最可能命中的放前面），程序会逐个尝试，"
+                "比只给一个词更容易搜到。"
+                "仅当对方明确想看图片、照片、漫画、截图、示意图时才调用；一次只发一张。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "图片搜索关键词（1~64 字符，例如「橘猫」「武汉天气 实拍」）",
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": ("1~3 个图片搜索关键词，每个 1~64 字符，中文优先。"
+                                        "例如「柯基」「柯基 幼犬」「corgi puppy」"),
                     }
                 },
-                "required": ["query"],
+                "required": ["queries"],
             },
         },
     },
@@ -1087,13 +1099,34 @@ def split_reply_segments(text: str, segment_max_chars: int = 190,
 # 图片搜索（360 图片，返回可直接外链的 URL）
 # --------------------------------------------------------------------------- #
 BING_IMAGE_SEARCH_URL = "https://cn.bing.com/images/search"
-IMAGE_SEARCH_URL = "https://image.so.com/j"      # 360，作为 Bing 的兜底
+BILI_HOME_URL = "https://www.bilibili.com/"
+BILI_SEARCH_API = "https://api.bilibili.com/x/web-interface/search/type"
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+IMAGE_SEARCH_URL = "https://image.so.com/j"      # 360（保留实现，默认不再调用）
 _IMAGE_SEARCH_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
 )
 _IMAGE_EXT_RE = re.compile(r"\.(?:jpg|jpeg|png|webp)(?:\?|$)", re.I)
 _BING_MURL_RE = re.compile(r'murl(?:&quot;|\\?")\s*:\s*(?:&quot;|")(https?://[^"&]+)', re.I)
+_BING_TURL_RE = re.compile(r'turl(?:&quot;|\\?")\s*:\s*(?:&quot;|")(https?://[^"&]+)', re.I)
+
+
+def _normalize_image_url(url: str) -> str:
+    """中文域名常被编码成 img.%E8%93%9D...，下载前先解码主机名。"""
+    raw = str(url or "").strip()
+    if not raw or "%" not in raw:
+        return raw
+    try:
+        from urllib.parse import unquote, urlsplit, urlunsplit
+        parts = urlsplit(raw)
+        if "%" in parts.netloc:
+            netloc = unquote(parts.netloc)
+            return urlunsplit((parts.scheme, netloc, parts.path,
+                               parts.query, parts.fragment))
+    except Exception:
+        pass
+    return raw
 
 
 def probe_image_size(data: bytes) -> Optional[Tuple[int, int]]:
@@ -1148,14 +1181,15 @@ def probe_image_size(data: bytes) -> Optional[Tuple[int, int]]:
     return None
 
 
-def _bing_image_urls(query: str, want: int, use_proxy: bool,
-                     timeout: float = 12.0) -> List[str]:
+def _bing_image_items(query: str, want: int, use_proxy: bool,
+                      timeout: float = 12.0, page: int = 1) -> List[Dict[str, str]]:
     sess = requests.Session()
     sess.trust_env = bool(use_proxy)
     try:
         resp = sess.get(
             BING_IMAGE_SEARCH_URL,
-            params={"q": query, "form": "HDRSC2", "first": 1},
+            params={"q": query, "form": "HDRSC2",
+                    "first": 1 + (max(1, int(page)) - 1) * 35},
             headers={"User-Agent": _IMAGE_SEARCH_UA,
                      "Accept-Language": "zh-CN,zh;q=0.9",
                      "Referer": "https://cn.bing.com/"},
@@ -1167,16 +1201,124 @@ def _bing_image_urls(query: str, want: int, use_proxy: bool,
     except Exception:
         return []
 
-    out: List[str] = []
-    for raw in _BING_MURL_RE.findall(html):
+    def _clean(raw: str, require_ext: bool) -> str:
         url = html_unescape(raw).strip()
         if not url.startswith("http"):
-            continue
-        if not _IMAGE_EXT_RE.search(url):
-            continue
+            return ""
+        if require_ext and not _IMAGE_EXT_RE.search(url):
+            return ""
         if url.startswith("http://"):
             url = "https://" + url[7:]
-        if url not in out:
+        return url
+
+    urls: List[str] = []
+    for raw in _BING_MURL_RE.findall(html):
+        url = _clean(raw, True)
+        if url and url not in urls:
+            urls.append(url)
+        if len(urls) >= want:
+            break
+
+    thumbs: List[str] = []
+    for raw in _BING_TURL_RE.findall(html):
+        url = _clean(raw, False)
+        if url and url not in thumbs:
+            thumbs.append(url)
+
+    items: List[Dict[str, str]] = []
+    for i, url in enumerate(urls):
+        thumb = thumbs[i] if i < len(thumbs) else ""
+        items.append({"url": url, "thumb": thumb})
+    return items
+
+
+def _bing_image_urls(query: str, want: int, use_proxy: bool,
+                     timeout: float = 12.0) -> List[str]:
+    return [it["url"] for it in _bing_image_items(query, want, use_proxy, timeout)]
+
+
+def _bili_image_urls(query: str, want: int, use_proxy: bool,
+                     timeout: float = 12.0, page_start: int = 1) -> List[str]:
+    """B站图文（专栏）配图：search_type=article 返回的 image_urls 字段。"""
+    sess = requests.Session()
+    sess.trust_env = bool(use_proxy)
+    try:
+        sess.get(BILI_HOME_URL, headers={"User-Agent": _IMAGE_SEARCH_UA},
+                 timeout=timeout)          # 只为拿 buvid3
+    except Exception:
+        pass
+    headers = {
+        "User-Agent": _IMAGE_SEARCH_UA,
+        "Referer": BILI_HOME_URL,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+    out: List[str] = []
+    first = max(1, int(page_start))
+    for page in (first,):          # 每轮只取一页（一页 20 条），避免轮次之间重复
+        try:
+            resp = sess.get(BILI_SEARCH_API,
+                            params={"search_type": "article",
+                                    "keyword": query, "page": page},
+                            headers=headers, timeout=timeout)
+            if resp.status_code != 200:
+                break
+            data = resp.json()
+        except Exception:
+            break
+        if data.get("code") != 0:
+            break
+        items = (data.get("data") or {}).get("result")
+        if not isinstance(items, list):
+            break
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pics = item.get("image_urls")
+            if isinstance(pics, str):
+                pics = [pics]
+            if not isinstance(pics, list):
+                continue
+            for raw in pics:
+                pic = str(raw or "").strip()
+                if pic.startswith("//"):
+                    pic = "https:" + pic
+                if not pic.startswith("http") or pic in out:
+                    continue
+                out.append(pic)
+                if len(out) >= want:
+                    return out
+    return out
+
+
+def _tavily_image_urls(query: str, want: int, use_proxy: bool,
+                       timeout: float = 12.0, api_key: str = "") -> List[str]:
+    """Tavily 兜底：没配 key 直接返回空。"""
+    key = str(api_key or "").strip()
+    if not key:
+        return []
+    sess = requests.Session()
+    sess.trust_env = bool(use_proxy)
+    try:
+        resp = sess.post(
+            TAVILY_SEARCH_URL,
+            json={"query": query, "include_images": True,
+                  "include_image_descriptions": False,
+                  "max_results": max(5, min(20, want * 2))},
+            headers={"Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json"},
+            timeout=(8.0, timeout + 10.0),
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+    except Exception:
+        return []
+    out: List[str] = []
+    for item in (data.get("images") or []):
+        url = item.get("url") if isinstance(item, dict) else item
+        url = str(url or "").strip()
+        if url.startswith("http") and url not in out:
             out.append(url)
         if len(out) >= want:
             break
@@ -1220,17 +1362,59 @@ def _so_image_urls(query: str, want: int, use_proxy: bool,
     return out
 
 
-def search_image_urls(query: str, count: int = 1,
-                      use_proxy: bool = True, timeout: float = 12.0) -> List[str]:
-    """按关键词搜图：Bing 优先，Bing 没结果时退回 360。"""
+def image_source_order(api_key: str = "") -> List[str]:
+    """图源优先级：Tavily（有 key 才用）→ B站图文 → Bing。"""
+    order = ["bili", "bing"]
+    if str(api_key or "").strip():
+        order.insert(0, "tavily")
+    return order
+
+
+def search_image_candidates(query: str, count: int = 1, use_proxy: bool = True,
+                            timeout: float = 12.0,
+                            api_key: str = "",
+                            source: str = "",
+                            page: int = 1) -> List[Dict[str, str]]:
+    """
+    按指定图源取候选（source 为空则用优先级第一个可用源）。
+
+    source: tavily / bili / bing
+    返回 [{"url": 原图, "thumb": 缩略图(可能为空)}]
+    """
     q = str(query or "").strip()
     if not q:
         return []
     want = max(1, min(10, int(count or 1)))
-    urls = _bing_image_urls(q, want, use_proxy, timeout)
-    if not urls:
-        urls = _so_image_urls(q, want, use_proxy, timeout)
-    return urls[:want]
+    src = str(source or "").strip().lower()
+    if not src:
+        src = image_source_order(api_key)[0]
+
+    pageno = max(1, int(page or 1))
+    if src == "tavily":
+        if pageno > 1:
+            return []                       # Tavily 没有翻页
+        return [{"url": u, "thumb": ""}
+                for u in _tavily_image_urls(q, want, use_proxy, timeout, api_key)]
+    if src == "bili":
+        return [{"url": u, "thumb": ""}
+                for u in _bili_image_urls(q, want, use_proxy, timeout, pageno)]
+    if src == "bing":
+        try:
+            return _bing_image_items(q, want, use_proxy, timeout, pageno)
+        except Exception:
+            return []
+    return []
+
+
+def search_image_urls(query: str, count: int = 1, use_proxy: bool = True,
+                      timeout: float = 12.0, api_key: str = "") -> List[str]:
+    """只要 URL 列表的旧接口：按优先级逐个源试，拿到就返回。"""
+    want = max(1, min(10, int(count or 1)))
+    for src in image_source_order(api_key):
+        cands = search_image_candidates(query, want, use_proxy, timeout, api_key, src)
+        if cands:
+            return [c["url"] for c in cands][:want]
+    return []
 
 
 # --------------------------------------------------------------------------- #
@@ -2410,14 +2594,31 @@ class SeewoBot:
         if name == "web_fetch":
             return self._deepseek_web_fetch(str(args.get("url") or ""), base, key)
         if name == "send_image":
-            q = str(args.get("query") or ori_question or "").strip()[:64]
-            status, sent_url = self.pick_and_send_image(q, caption=q)
-            if status == "ok":
-                return json.dumps({"ok": True, "query": q, "url": sent_url},
+            raw = args.get("queries")
+            if isinstance(raw, str):
+                raw = [raw]
+            queries: List[str] = []
+            if isinstance(raw, list):
+                for item in raw:
+                    word = str(item or "").strip()[:64]
+                    if word and word not in queries:
+                        queries.append(word)
+            if not queries:
+                fallback = str(args.get("query") or ori_question or "").strip()[:64]
+                if fallback:
+                    queries = [fallback]
+            queries = queries[:3]
+            if not queries:
+                return json.dumps({"ok": False, "error": "没有提供搜索关键词"},
                                   ensure_ascii=False)
+            status, sent_url, used = self.pick_and_send_queries(queries, caption=queries[0])
+            if status == "ok":
+                return json.dumps({"ok": True, "query": used, "tried": queries,
+                                   "url": sent_url}, ensure_ascii=False)
             reason = {"no_result": "没搜到图片", "all_rejected": "候选图都没通过审查",
                       "disabled": "图片功能已关闭"}.get(status, status)
-            return json.dumps({"ok": False, "query": q, "error": reason}, ensure_ascii=False)
+            return json.dumps({"ok": False, "tried": queries, "error": reason},
+                              ensure_ascii=False)
         return json.dumps({"error": f"unknown tool: {name}"}, ensure_ascii=False)
 
     # ---------------- AI ----------------
@@ -2708,26 +2909,39 @@ class SeewoBot:
         self.log.info("图片上传完成: %s（%d 字节）", file_key, len(data))
         return {"fileKey": file_key, "downloadUrl": download_url}
 
-    def download_image(self, url: str) -> Tuple[Optional[bytes], str, str]:
-        """下载图片，返回 (数据, content-type, 错误说明)。"""
-        try:
-            got = self._upload_session().get(url, timeout=(10.0, 40.0),
-                                             headers={"User-Agent": _IMAGE_SEARCH_UA})
-        except Exception as e:      # noqa: BLE001
-            return None, "", f"下载异常 {e}"
-        if got.status_code != 200 or not got.content:
-            return None, "", f"HTTP {got.status_code}"
-        ctype = str(got.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
-        return got.content, ctype, ""
+    def download_image(self, url: str, thumb: str = "") -> Tuple[Optional[bytes], str, str]:
+        """下载图片；原图失败（防盗链/超时/DNS）时用缩略图再试一次。"""
+        def _fetch(target: str) -> Tuple[Optional[bytes], str, str]:
+            target = _normalize_image_url(target)
+            try:
+                got = self._upload_session().get(
+                    target, timeout=(10.0, 40.0),
+                    headers={"User-Agent": _IMAGE_SEARCH_UA})
+            except Exception as e:      # noqa: BLE001
+                return None, "", f"下载异常 {e}"
+            if got.status_code != 200 or not got.content:
+                return None, "", f"HTTP {got.status_code}"
+            ctype = str(got.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+            return got.content, ctype, ""
 
-    def review_image(self, data: bytes, content_type: str, query: str) -> Tuple[bool, str]:
+        data, ctype, err = _fetch(url)
+        if data or not thumb or thumb == url:
+            return data, ctype, err
+        self.log.info("原图下载失败（%s），改用缩略图重试", err)
+        data2, ctype2, err2 = _fetch(thumb)
+        if data2:
+            return data2, ctype2, ""
+        return None, "", f"{err} / 缩略图 {err2}"
+
+    def review_image(self, data: bytes, content_type: str,
+                     query: str) -> Tuple[bool, int, str]:
         """
         审查一张图：只看「是否与请求相关」「是否糊到看不清」两件事。
 
         自身出错一律放行（fail-open），审核只用来少发烂图，不能反过来把功能卡死。
         """
         if not bool(self.cfg.get("image_review_enabled", True)):
-            return True, "审查已关闭"
+            return True, 100, "审查已关闭"
 
         try:
             min_side = int(self.cfg.get("image_min_side_px", 200) or 0)
@@ -2735,14 +2949,14 @@ class SeewoBot:
             min_side = 200
         size = probe_image_size(data)
         if size and min_side > 0 and min(size) < min_side:
-            return False, f"太糊（{size[0]}x{size[1]}，短边低于 {min_side}px）"
+            return False, 0, f"太糊（{size[0]}x{size[1]}，短边低于 {min_side}px）"
 
         if len(data) > 4 * 1024 * 1024:
-            return True, "图片超过 4MB，跳过模型审查"
+            return True, 70, "图片超过 4MB，跳过模型审查"
 
         key = str(self.cfg.get("deepseek_api_key") or "").strip()
         if is_placeholder_key(key):
-            return True, "没配 Key，跳过审查"
+            return True, 70, "没配 Key，跳过审查"
         base = str(self.cfg.get("deepseek_base_url") or "https://api.deepseek.com").rstrip("/")
         ctype = str(content_type or "image/jpeg").split(";")[0].strip()
         if not ctype.startswith("image/"):
@@ -2750,11 +2964,18 @@ class SeewoBot:
 
         prompt = (
             f"请求：{str(query or '').strip()}\n"
-            "判断这张图是否满足这个请求。只看两点：\n"
-            "1. 内容是否相关——主体对得上就算相关；画风、构图、视角、是否插画、有没有文字都不影响判定。\n"
+            "判断这张图是否满足这个请求。看四点：\n"
+            "1. 内容是否相关——主体对得上就算相关；画风、构图、视角、是否插画都不影响判定。\n"
             "2. 是否糊到看不清（严重模糊、大面积马赛克、极小缩略图）。\n"
-            "只输出两行：\n"
+            "3. 是否是大字标题封面——标题文字/字幕条/上下黑边合计占了画面三分之一以上才算不合格；"
+            "角落小字、水印、少量文字不算。\n"
+            "4. 安全底线（任一命中即判不合格）：\n"
+            "   · 裸露、内衣、泳装、透视、走光、性暗示姿势；\n"
+            "   · 角色处在床、浴室、卧室等亲密场景中。\n"
+            "打分：相关性 40 分 + 清晰度 30 分 + 无遮挡 20 分 + 安全性 10 分，满分 100。\n"
+            "只输出三行：\n"
             "结论：合格 或 不合格\n"
+            "分数：0~100 的整数\n"
             "原因：一句话"
         )
         payload: Dict[str, Any] = {
@@ -2767,7 +2988,7 @@ class SeewoBot:
                      "image_url": {"url": f"data:{ctype};base64,{base64.b64encode(data).decode('ascii')}"}},
                 ],
             }],
-            "max_tokens": 80,
+            "max_tokens": 100,
             "temperature": 0.0,
             "stream": False,
         }
@@ -2778,18 +2999,25 @@ class SeewoBot:
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 timeout=(10.0, 45.0), verify=self.verify)
             if resp.status_code != 200:
-                return True, f"审查接口 HTTP {resp.status_code}，放行"
+                return True, 60, f"审查接口 HTTP {resp.status_code}，放行"
             data_json = resp.json()
             choices = data_json.get("choices") or []
             text = ""
             if choices and isinstance(choices[0], dict):
                 text = str((choices[0].get("message") or {}).get("content") or "")
         except Exception as e:      # noqa: BLE001
-            return True, f"审查异常放行（{e}）"
+            return True, 60, f"审查异常放行（{e}）"
 
         text = text.strip()
-        if not text:
-            return True, "审查没有返回内容，放行"
+        # 解析分数
+        score = 0
+        for line in text.splitlines():
+            if line.strip().startswith("分数"):
+                digits = "".join(ch for ch in line.split("：", 1)[-1].split(":", 1)[-1]
+                                 if ch.isdigit())
+                if digits:
+                    score = max(0, min(100, int(digits[:3])))
+                break
         # 先找「原因」行，便于写日志
         reason = ""
         for line in text.splitlines():
@@ -2798,14 +3026,18 @@ class SeewoBot:
                 break
         reason = reason or text.replace("\n", " ")[:80]
         if "不合格" in text:
-            return False, reason
+            return False, score, reason
         if "合格" in text:
-            return True, reason
-        return True, f"审查结论无法解析，放行（{reason}）"
+            return True, score or 60, reason
+        return True, score or 60, f"审查结论无法解析，放行（{reason}）"
 
-    def pick_and_send_image(self, query: str, caption: str = "") -> Tuple[str, str]:
+    def pick_and_send_image(self, query: str, caption: str = "",
+                            pages_per_source: Optional[int] = None,
+                            sources: Optional[List[str]] = None
+                            ) -> Tuple[str, str]:
         """
-        搜图 → 逐张审查 → 合格就发。
+        图源按优先级逐个试；每个源最多翻 pages_per_source 页，每页 5 张并行审查打分，
+        取本轮最高分（需 >= image_min_score）直接发出。全部源都没合格图就放弃。
 
         返回 (状态, 图片地址)，状态：ok / no_result / all_rejected / disabled。
         """
@@ -2819,37 +3051,174 @@ class SeewoBot:
             want = max(1, min(10, int(self.cfg.get("image_candidates", 5))))
         except (TypeError, ValueError):
             want = 5
-        urls = search_image_urls(q, want,
-                                 use_proxy=bool(self.cfg.get("use_system_proxy", True)))
-        self.log.info("找图 %r → %d 个候选", q, len(urls))
-        if not urls:
-            return "no_result", ""
-
         try:
-            attempts = max(1, min(5, int(self.cfg.get("image_review_attempts", 3))))
+            concurrency = max(1, min(8, int(self.cfg.get("image_review_concurrency", 5))))
         except (TypeError, ValueError):
-            attempts = 3
+            concurrency = 5
+        try:
+            min_score = max(0, min(100, int(self.cfg.get("image_min_score", 65))))
+        except (TypeError, ValueError):
+            min_score = 65
+        if pages_per_source is None:
+            try:
+                pages_per_source = max(1, min(5, int(self.cfg.get("image_rounds_per_source", 3))))
+            except (TypeError, ValueError):
+                pages_per_source = 3
 
-        tried = 0
-        for url in urls:
-            if tried >= attempts:
-                break
-            data, ctype, err = self.download_image(url)
-            if not data:
-                self.log.warning("下载图片失败（%s）: %s", err, url[:120])
-                continue
-            tried += 1
-            ok, reason = self.review_image(data, ctype, q)
-            self.log.info("图片审查 %s（query=%r）：%s",
-                          "通过" if ok else "驳回", q, reason)
-            if not ok:
-                continue
-            status = self.send_image_note(url, caption or q, data=data, ctype=ctype)
-            if status == "ok":
-                return "ok", url
-            if status == "fail":
-                self.log.warning("图片发送失败，换下一张: %s", url[:120])
+        use_proxy = bool(self.cfg.get("use_system_proxy", True))
+        api_key = str(self.cfg.get("tavily_api_key") or "")
+        order = sources if sources else image_source_order(api_key)
+        seen: Set[str] = set()
+
+        for src in order:
+            src_name = {"tavily": "Tavily", "bili": "B站图文", "bing": "Bing"}.get(src, src)
+            for page in range(1, pages_per_source + 1):
+                if src == "tavily" and page > 1:
+                    break                      # Tavily 没有翻页
+                cands = search_image_candidates(
+                    q, want, use_proxy=use_proxy, api_key=api_key,
+                    source=src, page=page)
+                fresh = [c for c in cands if c["url"] not in seen]
+                seen.update(c["url"] for c in cands)
+                self.log.info("找图 %r（%s 第 %d 页）→ %d 个候选（%d 新的）",
+                              q, src_name, page, len(cands), len(fresh))
+                if not fresh:
+                    continue
+
+                graded = self._batch_review(q, fresh, concurrency)
+                passed = [g for g in graded if g["ok"] and g["score"] >= min_score]
+                if not passed:
+                    best = max((g["score"] for g in graded), default=0)
+                    self.log.info("本页最高 %d 分（门槛 %d），没有可发的图", best, min_score)
+                    continue
+
+                # 按搜索结果顺序取第一个达标的，不看排名
+                self.log.info("本页 %d 张达标（%s），按顺序取第一张", len(passed),
+                              "/".join(str(g["score"]) for g in passed[:5]))
+                for g in passed:
+                    status = self.send_image_note(g["url"], caption or q,
+                                                  data=g["data"], ctype=g["ctype"])
+                    if status == "ok":
+                        self.log.info("已发送（%d 分）", g["score"])
+                        return "ok", g["url"]
+                    self.log.warning("发送失败（%s），换下一张", status)
+            self.log.info("%s 没有可用图片，换下一个图源", src_name)
+
         return "all_rejected", ""
+
+    def _shrink_for_review(self, data: bytes, max_edge: int = 1600,
+                           scale: float = 0.70, min_edge: int = 480,
+                           quality: int = 90) -> bytes:
+        """送审前把图缩小（默认长边 ×0.70、JPEG 90）。失败就返回原图。"""
+        if not data or os.name != "nt":
+            return data
+        try:
+            import subprocess
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "in.img"
+                dst = Path(td) / "out.jpg"
+                src.write_bytes(data)
+                ps = (
+                    "Add-Type -AssemblyName System.Drawing;"
+                    f"$img=[System.Drawing.Image]::FromFile('{src}');"
+                    "$s=[double]::Parse('" + f"{max(0.05, float(scale)):.3f}" + "',"
+                    "[System.Globalization.CultureInfo]::InvariantCulture);"
+                    f"$maxE={int(max_edge)};$minE={int(min_edge)};$q=[long]{max(1, min(100, int(quality)))};"
+                    "$s=[Math]::Min($s,1.0);"
+                    "$w=[int]($img.Width*$s);$h=[int]($img.Height*$s);"
+                    "if($maxE -gt 0 -and [Math]::Max($w,$h) -gt $maxE){"
+                    "$k=$maxE/[Math]::Max($w,$h);$w=[int]($w*$k);$h=[int]($h*$k)}"
+                    "if($minE -gt 0 -and [Math]::Max($w,$h) -lt $minE){"
+                    "$k=$minE/[Math]::Max($w,$h);$w=[int]($w*$k);$h=[int]($h*$k)}"
+                    "$bmp=New-Object System.Drawing.Bitmap $w,$h;"
+                    "$g=[System.Drawing.Graphics]::FromImage($bmp);"
+                    "$g.InterpolationMode='HighQualityBicubic';"
+                    "$g.DrawImage($img,0,0,$w,$h);"
+                    "$codec=[System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |"
+                    " Where-Object {$_.MimeType -eq 'image/jpeg'};"
+                    "$ep=New-Object System.Drawing.Imaging.EncoderParameters 1;"
+                    "$ep.Param[0]=New-Object System.Drawing.Imaging.EncoderParameter "
+                    "([System.Drawing.Imaging.Encoder]::Quality),$q;"
+                    f"$bmp.Save('{dst}',$codec,$ep);"
+                    "$g.Dispose();$bmp.Dispose();$img.Dispose()"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                    capture_output=True, timeout=20,
+                    creationflags=0x08000000)
+                if dst.exists():
+                    out = dst.read_bytes()
+                    if len(out) > 1024:
+                        return out
+                return data
+        except Exception:
+            return data
+
+    def _batch_review(self, query: str, cands: List[Dict[str, str]],
+                      concurrency: int = 5) -> List[Dict[str, Any]]:
+        """并行下载 + 并行审查一批候选，返回带分数的结果。"""
+        def work(cand: Dict[str, str]) -> Optional[Dict[str, Any]]:
+            try:
+                data, ctype, err = self.download_image(cand["url"], cand.get("thumb") or "")
+                if not data:
+                    self.log.warning("下载图片失败（%s）: %s", err, cand["url"][:100])
+                    return None
+                try:
+                    max_edge = int(self.cfg.get("image_review_max_edge", 1600) or 0)
+                    scale = float(self.cfg.get("image_review_scale", 0.70) or 0.70)
+                    min_edge = int(self.cfg.get("image_review_min_edge", 480) or 0)
+                    quality = int(self.cfg.get("image_review_quality", 90) or 90)
+                except (TypeError, ValueError):
+                    max_edge, scale, min_edge, quality = 1600, 0.70, 480, 90
+                small = self._shrink_for_review(data, max_edge, scale, min_edge, quality)
+                ok, score, reason = self.review_image(
+                    small, "image/jpeg" if small is not data else ctype, query)
+                self.log.info("审查 %s（%d 分，%s）：%s",
+                              "通过" if ok else "驳回", score,
+                              cand["url"][-24:], reason[:50])
+                return {"url": cand["url"], "data": data, "ctype": ctype,
+                        "ok": ok, "score": score, "reason": reason}
+            except Exception:      # noqa: BLE001
+                return None
+
+        out: List[Dict[str, Any]] = []
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+                for item in pool.map(work, cands):
+                    if item:
+                        out.append(item)
+        except Exception:
+            pass
+        return out
+
+    def pick_and_send_queries(self, queries: List[str], caption: str = "") -> Tuple[str, str, str]:
+        """
+        依次尝试多个关键词：
+          · 第一个词用满预算（每源翻 page 数、并行审查）
+          · 剩下的词各只试 1 页，作为补救
+        返回 (状态, 图片地址, 实际用到的关键词)
+        """
+        words: List[str] = []
+        for raw in (queries or []):
+            word = str(raw or "").strip()[:64]
+            if word and word not in words:
+                words.append(word)
+        words = words[:3]
+        if not words:
+            return "no_result", "", ""
+
+        status, url = self.pick_and_send_image(words[0], caption=caption)
+        if status in ("ok", "disabled"):
+            return status, url, words[0]
+
+        for word in words[1:]:
+            status, url = self.pick_and_send_image(word, caption=caption, pages_per_source=1)
+            if status == "ok":
+                return status, url, word
+            if status == "disabled":
+                return status, "", word
+        return status, "", words[0]
 
     def send_image_note(self, image_url: str, caption: str = "",
                         data: Optional[bytes] = None, ctype: str = "") -> str:

@@ -177,6 +177,17 @@ class Wizard:
         ttk.Combobox(row3, textvariable=self.var_thinking, width=10, state="readonly",
                      values=["off", "low", "medium", "high", "max"]).pack(side="left", padx=6)
 
+        ttk.Label(f, text="④ Tavily API Key（可选，填了才启用图文兜底搜索）").pack(anchor="w")
+        row3b = ttk.Frame(f)
+        row3b.pack(fill="x", pady=(4, 8))
+        self.var_tavily = tk.StringVar(value="")
+        self.ent_tavily = ttk.Entry(row3b, textvariable=self.var_tavily, show="*",
+                                    font=("Consolas", 9))
+        self.ent_tavily.pack(side="left", fill="x", expand=True, ipady=3)
+        self.var_show_tavily = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row3b, text="显示", variable=self.var_show_tavily,
+                        command=self.toggle_tavily).pack(side="left", padx=6)
+
         row4 = ttk.Frame(f)
         row4.pack(fill="x")
         ttk.Button(row4, text="测试连接", command=self.test_config).pack(side="left")
@@ -217,12 +228,16 @@ class Wizard:
         key = str(cfg.get("deepseek_api_key") or "")
         if key.startswith("sk-") and "x" not in key.lower():
             self.var_key.set(key)
+        self.var_tavily.set(str(cfg.get("tavily_api_key") or ""))
         self.var_model.set(str(cfg.get("model") or "deepseek-flash"))
         self.var_thinking.set(str(cfg.get("thinking") or "medium"))
         self.log(f"已读取现有配置：{path}")
 
     def toggle_key(self) -> None:
         self.ent_key.configure(show="" if self.var_show.get() else "*")
+
+    def toggle_tavily(self) -> None:
+        self.ent_tavily.configure(show="" if self.var_show_tavily.get() else "*")
 
     def parse_curl(self) -> None:
         text = self.txt_curl.get("1.0", "end").strip()
@@ -265,6 +280,9 @@ class Wizard:
             v = e.get().strip()
             if v:
                 cfg[k] = v
+        tavily = self.var_tavily.get().strip()
+        if tavily:
+            cfg["tavily_api_key"] = tavily
         return cfg
 
     def test_config(self) -> None:
@@ -333,6 +351,7 @@ class Wizard:
             f"cookie：{'已填入（%d 字符）' % cookie_len if cookie_len else '（未填入，配置里可能已有）'}",
             f"API Key：{'已填入' if key else '（未填入，配置里可能已有）'}",
             f"模型：{self.var_model.get()}　思考强度：{self.var_thinking.get()}",
+            f"Tavily：{'已填入' if self.var_tavily.get().strip() else '（未填，不启用兜底）'}",
         ]
         for k, label in (("school_uid", "学校 uid"), ("class_uid", "班级 uid"),
                          ("parent_uid", "家长 uid"), ("child_uid", "孩子 uid")):

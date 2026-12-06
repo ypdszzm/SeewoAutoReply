@@ -68,6 +68,7 @@ def apply_form(cfg: dict, form: dict) -> dict:
     out["deepseek_model"] = str(form.get("model") or "deepseek-flash").strip()
     out["deepseek_thinking"] = str(form.get("thinking") or "medium").strip()
     out["use_system_proxy"] = bool(form.get("use_proxy"))
+    out["tavily_api_key"] = str(form.get("tavily_key") or "").strip()
     return out
 
 
@@ -230,6 +231,19 @@ class App:
         ttk.Button(row2, text="从剪贴板粘贴",
                    command=lambda: self.paste_into(self.ent_key)).pack(side="left")
 
+        # ---- tavily key（可选）----
+        f2b = ttk.LabelFrame(main, text=" 2b. Tavily API Key（可选，填了才启用图文兜底搜索） ")
+        f2b.pack(fill="x", **pad)
+        row2b = ttk.Frame(f2b)
+        row2b.pack(fill="x", padx=8, pady=8)
+        self.var_show_tavily = tk.BooleanVar(value=False)
+        self.ent_tavily = ttk.Entry(row2b, show="*")
+        self.ent_tavily.pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(row2b, text="显示", variable=self.var_show_tavily,
+                        command=self.toggle_tavily).pack(side="left", padx=6)
+        ttk.Button(row2b, text="从剪贴板粘贴",
+                   command=lambda: self.paste_into(self.ent_tavily)).pack(side="left")
+
         # ---- uid ----
         f3 = ttk.LabelFrame(main, text=" 3. 账号 UID（必填，抓包请求体里能看到） ")
         f3.pack(fill="x", **pad)
@@ -294,6 +308,7 @@ class App:
         self.ent_key.insert(0, "" if M.is_placeholder_key(key) else key)
         for k, ent in self.ents.items():
             ent.insert(0, str(cfg.get(k) or ""))
+        self.ent_tavily.insert(0, str(cfg.get("tavily_api_key") or ""))
         self.var_model.set(str(cfg.get("deepseek_model") or "deepseek-flash"))
         self.var_thinking.set(str(cfg.get("deepseek_thinking") or "medium"))
         self.var_proxy.set(bool(cfg.get("use_system_proxy", False)))
@@ -302,6 +317,7 @@ class App:
         form = {
             "cookie": self.txt_cookie.get("1.0", "end").strip(),
             "api_key": self.ent_key.get().strip(),
+            "tavily_key": self.ent_tavily.get().strip(),
             "model": self.var_model.get(),
             "thinking": self.var_thinking.get(),
             "use_proxy": self.var_proxy.get(),
@@ -313,6 +329,9 @@ class App:
     # ---------- 操作 ----------
     def toggle_key(self) -> None:
         self.ent_key.configure(show="" if self.var_show_key.get() else "*")
+
+    def toggle_tavily(self) -> None:
+        self.ent_tavily.configure(show="" if self.var_show_tavily.get() else "*")
 
     def paste_cookie(self) -> None:
         try:

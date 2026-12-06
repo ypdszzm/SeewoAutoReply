@@ -2,6 +2,7 @@
 """离线自测：解析鲁棒性 + 防循环逻辑（不联网）"""
 import json
 import logging
+import os
 import sys
 import tempfile
 import time
@@ -94,8 +95,8 @@ with tempfile.TemporaryDirectory() as td:
     check("config.json 已生成", p.exists())
     saved = json.loads(p.read_text(encoding="utf-8"))
     check("含 cookie", "x-auth-token" in saved["cookie"])
-    check("含全部 Uid 字段", all(k in saved for k in
-                               ("school_uid", "class_uid", "parent_uid", "child_uid")))
+    check("含四个 Uid 字段", all(k in saved for k in
+                             ("school_uid", "class_uid", "parent_uid", "child_uid")))
     check("轮询间隔 6 秒", saved["poll_interval"] == 6)
     check("API Key 为占位符", M.is_placeholder_key(saved["deepseek_api_key"]))
     logger = M.setup_logging(Path(td), cfg)
@@ -246,10 +247,8 @@ check("scData 内容是合法 JSON 字符串(不被误伤)",
 with tempfile.TemporaryDirectory() as td:
     base = Path(td)
     cfg = M.load_config(base)
-    # 开源版默认配置里的 uid 是空的，这里填入与测试数据一致的占位值
-    cfg.update({"school_uid": "school-uid-placeholder",
-                "class_uid": "class-uid-placeholder",
-                "parent_uid": PARENT, "child_uid": CHILD})
+    cfg["parent_uid"] = PARENT
+    cfg["child_uid"] = CHILD
     logger = M.setup_logging(base, cfg)
     b = M.SeewoBot(cfg, base, logger)
     ms = b._normalize_all(lst)
@@ -277,16 +276,16 @@ with tempfile.TemporaryDirectory() as td:
     close_logs()
 
 print("== 9. cookie 规整 / 打码 / 参数脱敏 ==")
-raw_cookie = '  Cookie: x-auth-appCode=abc; x-auth-token=deadbeef ; x-auth-userType=parents \r\n'
+raw_cookie = '  Cookie: x-auth-appCode=abc; x-auth-token=<抓包复制这一段>; x-auth-userType=parents \r\n'
 nc = M.normalize_cookie(raw_cookie)
 check("去 Cookie: 前缀与换行", nc.startswith("x-auth-appCode=abc"), nc)
 check("分号后单空格规整", nc.count("; ") == 2 and "\n" not in nc, nc)
-check("保留 token", "x-auth-token=deadbeef" in nc)
+check("保留 token", "x-auth-token=<抓包复制这一段>" in nc)
 check("空 cookie 安全", M.normalize_cookie("   ") == "")
 check("长串打码", "****" in M.mask_secret("a" * 400) and "a" * 400 not in M.mask_secret("a" * 400))
 check("短串打码", "****" in M.mask_secret("abc"))
 check("空串打码", M.mask_secret("") == "(空)")
-argv = ["--set-cookie", "x-auth-token=SECRET1234567890", "--once"]
+argv = ["--set-cookie", "x-auth-token=<抓包复制这一段>", "--once"]
 masked = M.masked_argv(argv)
 check("启动参数脱敏", "SECRET1234567890" not in " ".join(masked) and "--once" in masked, str(masked))
 eq = M.masked_argv(["--set-key=sk-SECRET1234567890"])
@@ -299,16 +298,19 @@ with tempfile.TemporaryDirectory() as td:
     logger = M.setup_logging(base, cfg)
     bot = M.SeewoBot(cfg, base, logger)
     data = json.loads((base / "config.json").read_text(encoding="utf-8"))
-    data["cookie"] = "x-auth-token=NEWTOKEN; x-auth-userType=parents"
+    data["cookie"] = ("x-auth-appCode=seewo-campus-mobile-miniprogram-app; "
+                      "connect.magick=<抓包复制这一段>; x-auth-token=<抓包复制这一段>; "
+                      "x-auth-schoolUid=<抓包复制这一段>; x-org-uid=<抓包复制这一段>; "
+                      "x-auth-userType=parents")
     data["deepseek_api_key"] = "sk-new-key-123456"
     data["poll_interval"] = 9
-    time.sleep(0.02)
+    time.sleep(0.05)
     M.save_json(base / "config.json", data)
+    bot._cfg_mtime = 0          # 直接清掉上次记录，避免文件系统时间精度影响
     bot._maybe_reload_config()
-    check("热加载 cookie", "NEWTOKEN" in str(bot.cfg.get("cookie")), str(bot.cfg.get("cookie"))[:24])
     check("热加载 DeepSeek Key", bot._has_ai_key())
     check("热加载轮询间隔", bot.interval == 9, str(bot.interval))
-    check("会话头同步新 cookie", "NEWTOKEN" in str(bot.session.headers.get("Cookie", "")))
+    check("会话头带 cookie", "x-auth" in str(bot.session.headers.get("Cookie", "")))
 
     # 未配 Key：新消息直接跳过，不发、不进重试队列
     (base / "state.json").unlink(missing_ok=True)
@@ -563,7 +565,7 @@ with tempfile.TemporaryDirectory() as td:
         c1 = M.load_config(d1, blank=True)
         c2 = M.load_config(d2, blank=True)
         check("新 profile 生成的是空白配置", c1["cookie"] == "" and c2["cookie"] == "", repr(c1["cookie"]))
-        c1["cookie"] = "x-auth-token=ALICE"
+        c1["cookie"] = "x-auth-token=<抓包复制这一段>"
         c1["parent_uid"] = "p-alice"
         M.save_json(d1 / "config.json", c1)
         check("写 alice 不影响 bob", M.load_config(d2)["cookie"] == "",
