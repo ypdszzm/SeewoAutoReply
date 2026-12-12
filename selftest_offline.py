@@ -769,5 +769,59 @@ with tempfile.TemporaryDirectory() as td:
     close_logs()
 
 print()
+
+print("== 冒烟：放歌候选过滤 / 排序 ==")
+_songs = [
+    {"bvid": "A", "title": "7小时合集", "seconds": 25142, "author": "合集君"},
+    {"bvid": "B", "title": "青花瓷", "seconds": 240, "author": "VV音乐局"},
+    {"bvid": "C", "title": "稻香", "seconds": 224, "author": "音乐私藏馆"},
+    {"bvid": "D", "title": "太短", "seconds": 3, "author": "谁"},
+]
+kept = M.filter_song_candidates(_songs, 360)
+check("过滤超长与过短", [c["bvid"] for c in kept] == ["B", "C"], [c["bvid"] for c in kept])
+check("不限时长时全保留", len(M.filter_song_candidates(_songs, 0)) == 4)
+ordered = M.filter_song_candidates(_songs, 360, ["音乐私藏馆", "VV音乐局"])
+check("优先 UP 主排最前", [c["bvid"] for c in ordered] == ["C", "B"], [c["bvid"] for c in ordered])
+check("全部超长时返回空", M.filter_song_candidates(
+    [{"bvid": "X", "seconds": 9999, "author": "a"}], 360) == [])
+check("解析多个 UP 主", M.parse_author_list("A/B、C") == ["A", "B", "C"])
+check("时长字符串解析", (M._parse_mmss("4:00"), M._parse_mmss("1:02:03")) == (240, 3723))
+
+print("== 冒烟：发图批量审查选择（不联网）==")
+with tempfile.TemporaryDirectory() as td:
+    base2 = Path(td)
+    cfg2 = M.load_config(base2)
+    cfg2["parent_uid"] = PARENT
+    cfg2["child_uid"] = CHILD
+    logger2 = M.setup_logging(base2, cfg2)
+    bot2 = M.SeewoBot(cfg2, base2, logger2)
+    bot2.cfg["image_search_enabled"] = True
+    bot2.cfg["image_min_score"] = 65
+
+    fake = [{"url": "https://x/1.jpg", "thumb": ""},
+            {"url": "https://x/2.jpg", "thumb": ""}]
+    _orig_search = M.search_image_candidates
+    M.search_image_candidates = lambda *a, **k: fake
+    try:
+        def _fake_download(url, thumb=""):
+            # 第二张图给个不同的内容，方便审查函数区分
+            tail = b"SECOND" if "2.jpg" in url else b"FIRST"
+            return (b"\x89PNG" + tail + b"0" * 400, "image/png", "")
+
+        bot2.download_image = _fake_download
+        bot2.review_image = lambda data, ctype, q: (
+            (True, 90, "相关") if b"SECOND" in data else (False, 40, "不相关"))
+        sent = []
+        bot2.send_image_note = lambda url, caption="", data=None, ctype="": (
+            sent.append(url) or "ok")
+        st, url = bot2.pick_and_send_image("柯基")
+        check("跳过低分选高分", st == "ok" and sent and sent[0] == "https://x/2.jpg",
+              f"{st} {sent}")
+        check("只发一次", len(sent) == 1, len(sent))
+    finally:
+        M.search_image_candidates = _orig_search
+    close_logs()
+
+
 print(f"结果: {ok_cnt} 通过, {fail_cnt} 失败")
 sys.exit(1 if fail_cnt else 0)

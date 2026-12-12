@@ -15,7 +15,7 @@ echo.
 if not exist "%TARGET%" mkdir "%TARGET%"
 
 echo [1/4] 复制文件 ...
-for %%F in (SeewoAutoReply.exe SeewoConfig.exe SeewoStudentSender.exe config.json Setsuna-Chinese.md deploy.bat stop.bat 强关.bat 更新cookie.bat 学生端发消息.bat 学生端监听.bat 添加账号.bat 说明.txt) do (
+for %%F in (SeewoAutoReply.exe SeewoConfig.exe SeewoStudentSender.exe config.json Setsuna-Chinese.md deploy.bat stop.bat 强关.bat 更新cookie.bat 学生端发消息.bat 学生端监听.bat ffmpeg.exe 添加账号.bat 说明.txt) do (
     if exist "%SRC%%%F" copy /y "%SRC%%%F" "%TARGET%\" >nul
 )
 

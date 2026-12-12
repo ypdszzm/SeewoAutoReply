@@ -17,12 +17,15 @@ SeewoAutoReply 配置向导（图形界面）
 from __future__ import annotations
 
 import json
+import os
 import queue
 import sys
 import threading
+import time
+import traceback
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 APP_DIR = (Path(sys.executable).resolve().parent
            if getattr(sys, "frozen", False) else Path(__file__).resolve().parent)
@@ -36,6 +39,112 @@ import seewo_autoreply as M  # noqa: E402
 # --------------------------------------------------------------------------- #
 def config_path(base: Path | None = None) -> Path:
     return (base or APP_DIR) / "config.json"
+
+
+def hide_own_console() -> None:
+    """控制台打包时，GUI 模式把自带的黑窗口藏起来（避免多一个空窗口）。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)      # SW_HIDE
+    except Exception:
+        pass
+
+
+def attach_parent_console() -> bool:
+    """无控制台打包时，若从终端启动就附加到父控制台，让 print 有地方去。"""
+    if os.name != "nt":
+        return sys.stdout is not None
+    try:
+        import ctypes
+        if not ctypes.windll.kernel32.AttachConsole(-1):
+            return sys.stdout is not None
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)   # type: ignore[assignment]
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)   # type: ignore[assignment]
+        return True
+    except Exception:
+        return sys.stdout is not None
+
+
+PREVIEW_LABELS = {
+    "": "默认账号（学校…84b1 · 孩子…6551）",
+    "同学B": "同学B（学校…22a0 · 孩子…9c31）",
+    "表妹": "表妹（未配置）",
+}
+
+_DEMO_COOKIE = (
+    "x-auth-appCode=seewo-campus-mobile-miniprogram-app; "
+    "connect.magick=s%3ADEMO-DEMO-DEMO-DEMO; "
+    "x-auth-schoolUid=demo-school-84b1; x-org-uid=demo-school-84b1; "
+    "x-auth-userType=parents; x-auth-token=demoToken0123456789abcdef-0190"
+)
+
+
+def preview_demo_cfg(name: str) -> dict:
+    """预览模式的示例数据（不读磁盘，避免泄露真实 cookie）。"""
+    cfg = M.blank_config()
+    if name == "表妹":
+        return cfg
+    cfg.update({
+        "cookie": _DEMO_COOKIE,
+        "deepseek_api_key": "sk-demo-preview-key-not-real",
+        "tavily_api_key": "" if name == "同学B" else "tvly-demo-preview",
+        "school_uid": "dem0school84b1" if not name else "dem0school22a0",
+        "class_uid": "dem0class0000ff",
+        "parent_uid": "dem0parent6551",
+        "child_uid": "dem0child6551" if not name else "dem0child9c31",
+        "deepseek_model": "deepseek-flash",
+        "deepseek_thinking": "medium",
+        "song_prefer_author": True,
+        "song_prefer_author_name": "VV音乐局/JLRS-LeoFM" if not name else "",
+        "song_max_seconds": 360,
+    })
+    return cfg
+
+
+PROFILES_ROOT = APP_DIR / "profiles"       # 与主程序 app_dir() 保持一致
+
+
+def list_profiles() -> list[str]:
+    """列出已存在的账号名（不含默认账号，默认用 "" 表示）。"""
+    out: list[str] = []
+    try:
+        if not PROFILES_ROOT.exists():
+            return out
+        for d in sorted(PROFILES_ROOT.iterdir()):
+            if not d.is_dir() or d.name.startswith("_"):
+                continue
+            if (d / "config.json").exists() or any(d.iterdir()):
+                out.append(d.name)
+    except Exception:
+        pass
+    return out
+
+
+def account_label(name: str) -> str:
+    """下拉框里显示的文案：默认 / 名字（学校·班级·孩子uid尾号 / 未配置）。"""
+    base = APP_DIR if not name else PROFILES_ROOT / name
+    title = "默认账号" if not name else name
+    try:
+        path = base / "config.json"
+        if not path.exists():
+            return f"{title}（未配置）"
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return f"{title}（未配置）"
+    cookie = str(cfg.get("cookie") or "").strip()
+    child = str(cfg.get("child_uid") or "").strip()
+    if not cookie or not child:
+        return f"{title}（未配置）"
+    tail = child[-4:] if len(child) >= 4 else child
+    pieces = [f"孩子…{tail}"]
+    school = str(cfg.get("school_uid") or "").strip()
+    if school:
+        pieces.insert(0, f"学校…{school[-4:]}")
+    return f"{title}（{' · '.join(pieces)}）"
 
 
 def load_cfg(base: Path | None = None) -> dict:
@@ -68,6 +177,13 @@ def apply_form(cfg: dict, form: dict) -> dict:
     out["deepseek_model"] = str(form.get("model") or "deepseek-flash").strip()
     out["deepseek_thinking"] = str(form.get("thinking") or "medium").strip()
     out["use_system_proxy"] = bool(form.get("use_proxy"))
+    out["song_prefer_author"] = bool(form.get("song_prefer"))
+    out["song_prefer_author_name"] = str(form.get("song_author") or "").strip()
+    out["song_cooldown_seconds"] = 0      # 默认不限制，需要时可手改 config.json
+    try:
+        out["song_max_seconds"] = max(0, int(str(form.get("song_max") or "360")))
+    except ValueError:
+        out["song_max_seconds"] = 360
     out["tavily_api_key"] = str(form.get("tavily_key") or "").strip()
     return out
 
@@ -171,19 +287,73 @@ def run_check(cfg: dict, base: Path | None = None) -> list[str]:
 # 图形界面
 # --------------------------------------------------------------------------- #
 class App:
-    def __init__(self, root: tk.Tk, base: Path | None = None) -> None:
+    def __init__(self, root: tk.Tk, base: Path | None = None,
+                 profile: str = "", preview: bool = False) -> None:
         self.root = root
-        self.base = base or APP_DIR
-        self.cfg = load_cfg(self.base)
+        self.preview = preview
+        self.profile = profile
+        self.base = base or (APP_DIR if not profile else APP_DIR / "profiles" / profile)
+        self.cfg = preview_demo_cfg(profile) if preview else load_cfg(self.base)
         self.ui_q: "queue.Queue[tuple[str, str]]" = queue.Queue()
 
-        root.title("SeewoAutoReply 配置向导" + ("" if self.base == APP_DIR else f" · {self.base.name}"))
-        root.geometry("760x640")
-        root.minsize(680, 560)
+        root.title("SeewoAutoReply 配置向导"
+                   + ("" if not self.profile else f" · {self.profile}")
+                   + ("  [界面预览]" if preview else ""))
+        root.geometry("780x700")
+        root.minsize(620, 460)
 
         pad = {"padx": 10, "pady": 4}
-        main = ttk.Frame(root, padding=10)
-        main.pack(fill="both", expand=True)
+
+        # ---------------- 账号栏 ----------------
+        bar = ttk.Frame(root, padding=(10, 8, 10, 2))
+        bar.pack(fill="x")
+        ttk.Label(bar, text="账号", font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        self.var_account = tk.StringVar()
+        self.cmb_account = ttk.Combobox(bar, textvariable=self.var_account,
+                                        state="readonly", width=42)
+        self.cmb_account.pack(side="left", padx=(6, 6))
+        self.cmb_account.bind("<<ComboboxSelected>>", self.on_account_changed)
+        ttk.Button(bar, text="+ 新建", width=8,
+                   command=self.create_account).pack(side="left")
+        ttk.Button(bar, text="删除", width=6,
+                   command=self.delete_account).pack(side="left", padx=(4, 0))
+        self.lbl_account_hint = ttk.Label(bar, text="", foreground="#666")
+        self.lbl_account_hint.pack(side="left", padx=(10, 0))
+        ttk.Separator(root, orient="horizontal").pack(fill="x", padx=10, pady=(6, 0))
+        self.refresh_account_list()
+
+        # 内容区放进可滚动容器：窗口小的时候也能滑到底部设置
+        _wrap = ttk.Frame(root)
+        _wrap.pack(fill="both", expand=True)
+        _canvas = tk.Canvas(_wrap, highlightthickness=0, borderwidth=0)
+        _vsb = ttk.Scrollbar(_wrap, orient="vertical", command=_canvas.yview)
+        _canvas.configure(yscrollcommand=_vsb.set)
+        _vsb.pack(side="right", fill="y")
+        _canvas.pack(side="left", fill="both", expand=True)
+
+        main = ttk.Frame(_canvas, padding=10)
+        _main_id = _canvas.create_window((0, 0), window=main, anchor="nw")
+
+        self._scroll_canvas = _canvas
+        self._scroll_main = main
+
+        def _sync_scroll(_event=None) -> None:
+            _canvas.configure(scrollregion=_canvas.bbox("all"))
+            try:
+                _canvas.itemconfigure(_main_id, width=_canvas.winfo_width())
+            except Exception:
+                pass
+
+        main.bind("<Configure>", _sync_scroll)
+        _canvas.bind("<Configure>", _sync_scroll)
+
+        def _on_wheel(event) -> None:
+            try:
+                _canvas.yview_scroll(int(-event.delta / 120), "units")
+            except Exception:
+                pass
+
+        _canvas.bind_all("<MouseWheel>", _on_wheel)
 
         # ---- 快速填写 ----
         f0 = ttk.LabelFrame(main, text=" 0. 快速填写（推荐）：粘贴抓包得到的 cURL ")
@@ -278,6 +448,25 @@ class App:
         ttk.Checkbutton(row4, text="走系统代理（本机开了 Clash 等才勾）",
                         variable=self.var_proxy).pack(side="left")
 
+        # ---- 放歌 ----
+        f5 = ttk.LabelFrame(main, text=" 4b. 放歌（B站搜歌 → 语音留言） ")
+        f5.pack(fill="x", **pad)
+        row5 = ttk.Frame(f5)
+        row5.pack(fill="x", padx=8, pady=(8, 2))
+        self.var_song_prefer = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row5, text="优先同一位 UP 主", variable=self.var_song_prefer).pack(side="left")
+        ttk.Label(row5, text="   优先 UP 主").pack(side="left")
+        self.ent_song_author = ttk.Entry(row5, width=52)
+        self.ent_song_author.pack(side="left", padx=(4, 6), fill="x", expand=True)
+        ttk.Label(row5, text="多个用 / 分隔，留空=自动记住", foreground="#666").pack(side="left")
+
+        row5b = ttk.Frame(f5)
+        row5b.pack(fill="x", padx=8, pady=(2, 8))
+        ttk.Label(row5b, text="最长时长（秒）").pack(side="left")
+        self.var_song_max = tk.StringVar(value="360")
+        ttk.Entry(row5b, textvariable=self.var_song_max, width=8).pack(side="left", padx=(4, 6))
+        ttk.Label(row5b, text="默认 360，滤掉循环歌单；0=不限").pack(side="left")
+
         # ---- buttons ----
         fbtns = ttk.Frame(main)
         fbtns.pack(fill="x", **pad)
@@ -300,8 +489,113 @@ class App:
         self.log("填好后点「保存并检测」。程序本体用 deploy.bat 启动。")
 
     # ---------- 表单 ----------
+    # ---------------- 账号切换 ----------------
+    def _account_names(self) -> list[str]:
+        if self.preview:
+            return ["", "同学B", "表妹"]
+        return [""] + list_profiles()
+
+    def refresh_account_list(self) -> None:
+        names = self._account_names()
+        if self.preview:
+            labels = [PREVIEW_LABELS.get(n, n) for n in names]
+        else:
+            labels = [account_label(n) for n in names]
+        self.cmb_account.configure(values=labels)
+        try:
+            idx = names.index(self.profile)
+        except ValueError:
+            idx = 0
+        self.cmb_account.current(idx)
+        if self.preview:
+            self.lbl_account_hint.configure(text="预览版 · 不写盘")
+        else:
+            self.lbl_account_hint.configure(text=f"目录：{self.base.name}")
+
+    def on_account_changed(self, _event=None) -> None:
+        idx = self.cmb_account.current()
+        names = self._account_names()
+        if idx < 0 or idx >= len(names):
+            return
+        name = names[idx]
+        if name == self.profile:
+            return
+        self.profile = name
+        self.base = APP_DIR if not name else PROFILES_ROOT / name
+        self.cfg = preview_demo_cfg(name) if self.preview else load_cfg(self.base)
+        self.load_into_form()
+        self.root.title("SeewoAutoReply 配置向导"
+                        + ("" if not name else f" · {name}")
+                        + ("  [界面预览]" if self.preview else ""))
+        self.refresh_account_list()
+        self.log_line(f"已切换到账号：{name or '默认账号'}")
+
+    def create_account(self) -> None:
+        if self.preview:
+            messagebox.showinfo("预览版", "预览版不能真的新建账号。")
+            return
+        name = simpledialog.askstring("新建账号", "给这个账号起个名字（字母/数字/中文）：",
+                                      parent=self.root)
+        if not name:
+            return
+        try:
+            slug = M.profile_slug(name)
+        except ValueError as e:
+            messagebox.showerror("名字不合法", str(e))
+            return
+        folder = PROFILES_ROOT / slug
+        if folder.exists():
+            messagebox.showwarning("已存在", f"账号「{name}」已经存在了。")
+            return
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            M.save_json(folder / "config.json", M.blank_config())
+        except Exception as e:      # noqa: BLE001
+            messagebox.showerror("创建失败", str(e))
+            return
+        self.profile = slug
+        self.base = folder
+        self.cfg = load_cfg(self.base)
+        self.load_into_form()
+        self.refresh_account_list()
+        self.log_line(f"已新建账号：{name}（目录 {folder}）")
+
+    def delete_account(self) -> None:
+        if not self.profile:
+            messagebox.showinfo("不能删除", "默认账号不能删。")
+            return
+        if self.preview:
+            messagebox.showinfo("预览版", "预览版不能真的删除账号。")
+            return
+        name = self.profile
+        if not messagebox.askyesno("删除账号",
+                                   f"确定删除账号「{name}」？\n\n"
+                                   "配置、存档、日志都会一起移走（不是彻底删掉，"
+                                   "会改名成 _已删除_ 开头的文件夹，可手动恢复）。"):
+            return
+        src = PROFILES_ROOT / name
+        dst = PROFILES_ROOT / f"_已删除_{name}_{time.strftime('%Y%m%d_%H%M%S')}"
+        try:
+            src.rename(dst)
+        except Exception as e:      # noqa: BLE001
+            messagebox.showerror("删除失败", str(e))
+            return
+        self.profile = ""
+        self.base = APP_DIR
+        self.cfg = load_cfg(self.base)
+        self.load_into_form()
+        self.refresh_account_list()
+        self.log_line(f"已删除账号：{name} → {dst.name}")
+
     def load_into_form(self) -> None:
         cfg = self.cfg
+        # 先清空（切换账号时复用同一个窗口）
+        self.txt_cookie.delete("1.0", "end")
+        for ent in self.ents.values():
+            ent.delete(0, "end")
+        self.ent_key.delete(0, "end")
+        self.ent_tavily.delete(0, "end")
+        self.ent_song_author.delete(0, "end")
         self.txt_cookie.delete("1.0", "end")
         self.txt_cookie.insert("1.0", str(cfg.get("cookie") or ""))
         key = str(cfg.get("deepseek_api_key") or "")
@@ -312,6 +606,9 @@ class App:
         self.var_model.set(str(cfg.get("deepseek_model") or "deepseek-flash"))
         self.var_thinking.set(str(cfg.get("deepseek_thinking") or "medium"))
         self.var_proxy.set(bool(cfg.get("use_system_proxy", False)))
+        self.var_song_prefer.set(bool(cfg.get("song_prefer_author", True)))
+        self.ent_song_author.insert(0, str(cfg.get("song_prefer_author_name") or ""))
+        self.var_song_max.set(str(cfg.get("song_max_seconds", 360)))
 
     def collect(self) -> dict:
         form = {
@@ -321,6 +618,9 @@ class App:
             "model": self.var_model.get(),
             "thinking": self.var_thinking.get(),
             "use_proxy": self.var_proxy.get(),
+            "song_prefer": self.var_song_prefer.get(),
+            "song_author": self.ent_song_author.get().strip(),
+            "song_max": self.var_song_max.get().strip(),
         }
         for k, ent in self.ents.items():
             form[k] = ent.get().strip()
@@ -385,6 +685,9 @@ class App:
             self.log("五个都齐了，点「保存并检测」验证一下")
 
     def save(self, quiet: bool = False) -> bool:
+        if self.preview:
+            self.log_line("[预览版] 没有写任何文件。")
+            return False
         cfg = self.collect()
         warnings = []
         if "x-auth-token" not in cfg["cookie"]:
@@ -458,6 +761,11 @@ class App:
         self.txt_log.configure(state="disabled")
 
 
+def has_preview(argv: list[str]) -> bool:
+    """--preview：空壳预览模式，只显示界面，不读写配置。"""
+    return "--preview" in argv
+
+
 def parse_profile(argv: list[str]) -> str:
     """从命令行取 --profile 名字；没有就返回空串（=默认账号）。"""
     if "--profile" in argv:
@@ -470,6 +778,10 @@ def parse_profile(argv: list[str]) -> str:
 def main() -> int:
     M.enable_system_trust_store()
     profile = parse_profile(sys.argv)
+    preview = has_preview(sys.argv)
+    if preview:
+        base = APP_DIR
+        profile = ""
     try:
         base = M.app_dir(profile) if profile else APP_DIR
     except ValueError as e:
@@ -478,26 +790,41 @@ def main() -> int:
 
     if "--check" in sys.argv:
         cfg = load_cfg(base)
-        ok = True
-        for line in run_check(cfg, base):
+        lines = list(run_check(cfg, base))
+        ok = all(line.startswith("✔") for line in lines)
+        text = "\n".join(lines)
+        try:                                  # 无控制台时也能拿到结果
+            (base / "check_result.txt").write_text(text, encoding="utf-8")
+        except Exception:
+            pass
+        if attach_parent_console():
             try:
-                print(line)
-            except UnicodeEncodeError:
-                # GBK 控制台打不出 ✔ / ✘，退化成 ASCII
-                print(line.encode("gbk", "replace").decode("gbk", "replace"))
-            ok = ok and line.startswith("✔")
+                print(text)
+            except Exception:
+                pass
         return 0 if ok else 1
     if profile:
         print(f"配置账号：{profile}｜目录：{base}")
+    hide_own_console()          # GUI 模式：把自己那个黑控制台藏掉
     root = tk.Tk()
     try:
         root.iconbitmap(default="")      # 没有图标也不报错
     except Exception:      # noqa: BLE001
         pass
-    App(root, base)
+    App(root, base, profile=profile, preview=preview)
     root.mainloop()
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except BaseException:
+        try:
+            (APP_DIR / "config_error.log").write_text(
+                traceback.format_exc(), encoding="utf-8")
+        except Exception:
+            pass
+        raise

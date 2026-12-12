@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -29,11 +30,43 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NEW_CONSOLE = 0x00000010
 
 EXE_NAME = "SeewoAutoReply.exe"
+# 这些是用户数据：覆盖安装时一律保留，不拿包里的覆盖
+KEEP_ON_UPGRADE = ["sessions.json", "state.json", "run.log", "config.json", "worker.pid", "watchdog.pid"]
+
 COPY_FILES = [
     EXE_NAME, "SeewoConfig.exe", "SeewoStudentSender.exe", "config.json",
     "Setsuna-Chinese.md", "deploy.bat", "stop.bat", "强关.bat", "更新cookie.bat",
     "学生端发消息.bat", "学生端监听.bat", "添加账号.bat", "说明.txt",
+    "ffmpeg.exe",
 ]
+
+
+PAYLOAD_MAGIC = b"SEEWOPAY"
+PAYLOAD_TAIL = 24          # magic(8) + offset(8) + length(8)
+
+
+def read_embedded_payload() -> bytes | None:
+    """从自己的 exe 尾部读出 payload.zip（没有就返回 None）。"""
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        exe = Path(sys.executable)
+        total = exe.stat().st_size
+        if total <= PAYLOAD_TAIL:
+            return None
+        with exe.open("rb") as f:
+            f.seek(total - PAYLOAD_TAIL)
+            tail = f.read(PAYLOAD_TAIL)
+            if not tail.startswith(PAYLOAD_MAGIC):
+                return None
+            offset = int.from_bytes(tail[8:16], "big")
+            length = int.from_bytes(tail[16:24], "big")
+            if length <= 0 or offset <= 0 or offset + length > total - PAYLOAD_TAIL:
+                return None
+            f.seek(offset)
+            return f.read(length)
+    except Exception:
+        return None
 
 
 def app_dir() -> Path:
@@ -54,12 +87,16 @@ class Wizard:
         self.dry_run = dry_run
         self.q: "queue.Queue[tuple[str, str]]" = queue.Queue()
         self.cfg: dict = {}
+        self._payload_dir: Path | None = None
         self._cookie_value = ""
         self.step = 0
 
         root.title("SeewoAutoReply 安装向导")
-        root.geometry("760x620")
-        root.minsize(720, 580)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        win_w = max(600, min(780, sw - 40))
+        win_h = max(460, min(660, sh - 90))
+        root.geometry(f"{win_w}x{win_h}")
+        root.minsize(min(600, win_w), min(440, win_h))
 
         # 顶部标题
         head = ttk.Frame(root, padding=(18, 14, 18, 6))
@@ -73,9 +110,39 @@ class Wizard:
                                   font=("Microsoft YaHei UI", 11, "bold"), padding=(18, 8))
         self.lbl_step.pack(fill="x")
 
-        # 内容区
-        self.body = ttk.Frame(root, padding=(18, 4, 18, 8))
-        self.body.pack(fill="both", expand=True)
+        # 底部按钮区先占位，保证任何窗口高度下都能看到「下一步」
+        self._foot_holder = ttk.Frame(root)
+        self._foot_holder.pack(side="bottom", fill="x")
+
+        # 内容区放进可滚动 Canvas，小屏也能滑到底
+        _wrap = ttk.Frame(root)
+        _wrap.pack(fill="both", expand=True)
+        self._canvas = tk.Canvas(_wrap, highlightthickness=0, borderwidth=0)
+        _vsb = ttk.Scrollbar(_wrap, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=_vsb.set)
+        _vsb.pack(side="right", fill="y")
+        self._canvas.pack(side="left", fill="both", expand=True)
+
+        self.body = ttk.Frame(self._canvas, padding=(18, 4, 18, 8))
+        self._body_id = self._canvas.create_window((0, 0), window=self.body, anchor="nw")
+
+        def _sync(_e=None) -> None:
+            self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+            try:
+                self._canvas.itemconfigure(self._body_id, width=self._canvas.winfo_width())
+            except Exception:
+                pass
+
+        self.body.bind("<Configure>", _sync)
+        self._canvas.bind("<Configure>", _sync)
+
+        def _wheel(event) -> None:
+            try:
+                self._canvas.yview_scroll(int(-event.delta / 120), "units")
+            except Exception:
+                pass
+
+        self._canvas.bind_all("<MouseWheel>", _wheel)
 
         self.frames = {}
         for name, builder in (("dir", self.build_dir), ("cfg", self.build_cfg), ("done", self.build_done)):
@@ -84,7 +151,7 @@ class Wizard:
             builder(f)
 
         # 底部按钮
-        foot = ttk.Frame(root, padding=(18, 6, 18, 14))
+        foot = ttk.Frame(self._foot_holder, padding=(18, 6, 18, 14))
         foot.pack(fill="x")
         self.btn_back = ttk.Button(foot, text="上一步", command=self.go_back)
         self.btn_next = ttk.Button(foot, text="下一步", command=self.go_next)
@@ -335,6 +402,10 @@ class Wizard:
                   "第 2 步 / 共 3 步：填写配置",
                   "第 3 步 / 共 3 步：安装并启动")
         self.lbl_step.configure(text=titles[idx])
+        try:
+            self._canvas.yview_moveto(0)
+        except Exception:
+            pass
         self.btn_back.configure(state="normal" if idx > 0 else "disabled")
         self.btn_next.configure(text=("下一步", "下一步", "开始安装")[idx])
         if idx == 1 and not getattr(self, "_cfg_loaded", False):
@@ -403,22 +474,72 @@ class Wizard:
         self.btn_back.configure(state="disabled")
         threading.Thread(target=self._install_worker, daemon=True).start()
 
+    def ensure_source(self) -> bool:
+        """如果安装包是“单文件自解压”形式，先把 payload 解到临时目录。"""
+        if (self.src / EXE_NAME).exists():
+            return True
+        data = read_embedded_payload()
+        if not data:
+            return False
+        import tempfile
+        import zipfile
+        tmp = Path(tempfile.mkdtemp(prefix="seewo_setup_"))
+        try:
+            zp = tmp / "payload.zip"
+            zp.write_bytes(data)
+            with zipfile.ZipFile(zp) as z:
+                z.extractall(tmp)
+            zp.unlink(missing_ok=True)
+        except Exception as e:      # noqa: BLE001
+            self.q.put(("out", f"[!] 解包安装文件失败：{e}"))
+            return False
+        self._payload_dir = tmp
+        self.src = tmp
+        return True
+
     def _install_worker(self) -> None:
         ok = False
         try:
+            if not self.ensure_source():
+                self.q.put(("out", "[!] 找不到要安装的文件（安装包可能不完整）"))
+                self.q.put(("done", "0"))
+                return
             base = getattr(self, "_target_for_install", self.target)
+            existed = base.exists() and any(base.iterdir()) if base.exists() else False
             base.mkdir(parents=True, exist_ok=True)
+
+            # 覆盖安装：先备份旧存档，再跳过所有用户数据
+            if existed:
+                stamps = time.strftime("%Y%m%d")
+                for name in ("sessions.json", "state.json"):
+                    src_old = base / name
+                    if src_old.exists():
+                        try:
+                            bak = base / f"{src_old.stem}_backup_{stamps}.json"
+                            shutil.copy2(src_old, bak)
+                            self.q.put(("out", f"　　　已备份旧 {name} → {bak.name}"))
+                        except Exception:
+                            pass
+                self.q.put(("out", "[!] 检测到已有安装：存档、配置、日志都会保留，只更新程序文件"))
+
             copied = 0
+            kept = []
             names = list(COPY_FILES)
             if getattr(sys, "frozen", False):
                 names.append(Path(sys.executable).name)
             for name in names:
                 s = self.src / name
-                if not s.exists() or s.resolve() == (base / name).resolve():
+                dst = base / name
+                if not s.exists() or s.resolve() == dst.resolve():
                     continue
-                shutil.copy2(s, base / name)
+                if existed and name in KEEP_ON_UPGRADE and dst.exists():
+                    kept.append(name)
+                    continue
+                shutil.copy2(s, dst)
                 copied += 1
-            self.q.put(("out", f"[1/4] 复制 {copied} 个文件 → {base}"))
+            if kept:
+                self.q.put(("out", f"[1/4] 保留 {len(kept)} 个数据文件：{', '.join(kept)}"))
+            self.q.put(("out", f"[1/4] 复制 {copied} 个程序文件 → {base}"))
 
             exe = base / EXE_NAME
             if not exe.exists():
@@ -505,6 +626,17 @@ class Wizard:
             pass
         self.root.after(200, self.pump)
 
+    def cleanup_payload_dir(self) -> None:
+        """删掉解包用的临时目录。"""
+        if not self._payload_dir:
+            return
+        try:
+            shutil.rmtree(self._payload_dir, ignore_errors=True)
+            self._append(self.txt_out, "已清理安装临时文件")
+        except Exception:
+            pass
+        self._payload_dir = None
+
     def cleanup_source(self) -> None:
         """删掉安装包里的文件（已经复制到安装目录了），最后把自己也删掉。"""
         base = getattr(self, "_target_for_install", self.target)
@@ -526,12 +658,19 @@ class Wizard:
                 pass
         self._append(self.txt_out, f"已删除安装包内 {removed} 个文件")
 
-        exe = self.src / "SeewoSetup.exe"
+        pack_dir = app_dir()          # 安装包所在目录（不是解包临时目录）
+        exe = pack_dir / "SeewoSetup.exe"
         if exe.exists() and getattr(sys, "frozen", False):
-            cmd = f'cmd /c ping -n 3 127.0.0.1 >nul & del /f /q "{exe}"'
+            cfg = pack_dir / "config.json"
+            parts = [f'ping -n 3 127.0.0.1 >nul',
+                     f'del /f /q "{exe}"']
+            if cfg.exists():
+                parts.append(f'del /f /q "{cfg}"')
+            parts.append(f'rmdir /q "{pack_dir}"')
+            cmd = "cmd /c " + " & ".join(parts)
             try:
                 subprocess.Popen(cmd, shell=True, creationflags=CREATE_NO_WINDOW)
-                self._append(self.txt_out, "安装包本体将在窗口关闭后自动删除")
+                self._append(self.txt_out, "安装包（含 config.json）将在窗口关闭后自动删除")
             except Exception:
                 pass
 
@@ -552,7 +691,8 @@ class Wizard:
             return
         try:
             if getattr(self, "var_cleanup", None) is not None and self.var_cleanup.get():
-                self.cleanup_source()
+                self.cleanup_payload_dir()      # 先清临时解包目录
+                self.cleanup_source()           # 再删安装包本身
         except Exception:
             pass
         self.btn_next.configure(text="完成并退出", state="normal",

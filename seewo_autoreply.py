@@ -63,7 +63,7 @@ import requests
 # 常量
 # --------------------------------------------------------------------------- #
 APP_NAME = "SeewoAutoReply"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 API_HOST = "https://m-campus.seewo.com"
 API_PATH = "/class/apis.json"
@@ -354,6 +354,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "image_review_max_edge": 1600, # 长边上限，避免超大图仍很大（0=不限）
     "image_review_min_edge": 480,  # 长边下限，太小会看不清（0=不限）
 
+    # ---------- 放歌（B站搜歌 → ffmpeg 转 mp3 → 语音留言）----------
+    "song_enabled": True,          # 允许 #放歌 指令
+    "song_clip_seconds": 0,        # 0=整首；填数字则只截前 N 秒
+    "song_max_seconds": 360,       # 视频最长多少秒（默认 6 分钟，滤掉循环歌单；0=不限）
+    "song_bitrate": "128k",        # 转码码率
+    "song_cooldown_seconds": 0,    # 两次放歌最小间隔（秒，0=不限制，默认不限）
+    "song_prefer_author": True,    # 记住上次成功的 UP 主，下次优先选 ta 的作品
+    "song_prefer_author_name": "", # 显式指定优先 UP 主，多个用 / 分隔（填了就优先用它，忽略自动记忆）
+
     # ---------- 对话上下文 ----------
     "context_enabled": True,      # 是否把对话历史带给 AI（让它记得聊过什么）
     "context_turns": 6,           # 【已废弃】现在不再按轮数截断，见下面两个压缩参数
@@ -479,6 +488,42 @@ WEB_SEARCH_TOOLS: List[Dict[str, Any]] = [
         },
     },
 ]
+
+PLAY_SONG_TOOL: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "play_song",
+        "description": (
+            "从 B站 找一首歌，转成 mp3 并以语音留言发给对方。"
+            "仅当对方明确表示想听歌、点歌、要音乐时才调用；一次只放一首，不要连着放。"
+            "默认发整首：除非对方明确要求截取（例如「只放30秒」「放副歌那段」「从1分钟开始」），"
+            "否则 start 和 seconds 都留空或填 0。"
+            "不要自行截断——对方没提要截，就必须发整首。"
+            "请给 1~3 个歌名候选（最可能对的放前面），程序会逐个尝试。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "1~3 个歌名，例如 [\"青花瓷\", \"周杰伦 青花瓷\"]",
+                },
+                "seconds": {
+                    "type": "integer",
+                    "description": "片段长度（秒）。**仅当对方明确要求截取时**才填；"
+                                   "否则不填或填 0 = 整首。例：对方说「只放30秒」→ 30。",
+                },
+                "start": {
+                    "type": "integer",
+                    "description": "从第几秒开始（默认 0）。**仅当对方明确指定起点时**才填；"
+                                   "否则填 0。例：对方说「从1分钟开始放30秒」→ start=60, seconds=30。",
+                },
+            },
+            "required": ["queries"],
+        },
+    },
+}
 
 WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
@@ -1110,6 +1155,222 @@ _IMAGE_SEARCH_UA = (
 _IMAGE_EXT_RE = re.compile(r"\.(?:jpg|jpeg|png|webp)(?:\?|$)", re.I)
 _BING_MURL_RE = re.compile(r'murl(?:&quot;|\\?")\s*:\s*(?:&quot;|")(https?://[^"&]+)', re.I)
 _BING_TURL_RE = re.compile(r'turl(?:&quot;|\\?")\s*:\s*(?:&quot;|")(https?://[^"&]+)', re.I)
+
+
+def filter_song_candidates(cands: List[Dict[str, Any]], max_seconds: int,
+                           prefer_list: Optional[List[str]] = None
+                           ) -> List[Dict[str, Any]]:
+    """
+    放歌候选：先按时长过滤（10~max 秒），再按优先 UP 主排序。
+    纯函数，方便离线测试。
+    """
+    out = list(cands or [])
+    if max_seconds and max_seconds > 0:
+        out = [c for c in out if 10 <= int(c.get("seconds") or 0) <= max_seconds]
+    names = [str(x).strip() for x in (prefer_list or []) if str(x).strip()]
+    if names:
+        def rank(c: Dict[str, Any]) -> int:
+            who = str(c.get("author") or "")
+            return names.index(who) if who in names else len(names)
+        out = sorted(out, key=rank)
+    return out
+
+
+def parse_author_list(text: str) -> List[str]:
+    """把 "A/B／C、D" 拆成 ['A','B','C','D']。"""
+    raw = str(text or "").replace("／", "/").replace("、", "/").replace("，", "/")
+    out: List[str] = []
+    for part in raw.split("/"):
+        name = part.strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def find_ffmpeg() -> Optional[Path]:
+    """找 ffmpeg：先看 exe 同目录，再找 PATH。"""
+    name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    for folder in (exe_dir(), Path.cwd()):
+        cand = folder / name
+        if cand.exists():
+            return cand
+    from shutil import which
+    found = which("ffmpeg")
+    return Path(found) if found else None
+
+
+def audio_duration_seconds(path: Path) -> int:
+    """用 ffmpeg -i 的 stderr 解析时长，失败返回 0。"""
+    ff = find_ffmpeg()
+    if not ff or not path.exists():
+        return 0
+    try:
+        import subprocess
+        p = subprocess.run([str(ff), "-hide_banner", "-i", str(path)],
+                           capture_output=True, timeout=30,
+                           creationflags=0x08000000 if os.name == "nt" else 0)
+        text = (p.stderr or b"").decode("utf-8", "replace")
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+        if m:
+            h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
+            return int(round(h * 3600 + mi * 60 + s))
+    except Exception:
+        pass
+    return 0
+
+
+def _parse_mmss(text: str) -> int:
+    """"4:00" / "1:02:03" → 秒。"""
+    parts = str(text or "").strip().split(":")
+    try:
+        nums = [int(x) for x in parts]
+    except ValueError:
+        return 0
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return 0
+
+
+def _strip_html(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", str(text or "")).replace("&quot;", '"').strip()
+
+
+_BILI_SESSION: Optional[requests.Session] = None
+
+
+def _bili_session() -> requests.Session:
+    """带 buvid3 的会话（B站接口需要）。"""
+    global _BILI_SESSION
+    if _BILI_SESSION is None:
+        sess = requests.Session()
+        sess.trust_env = False
+        try:
+            sess.get("https://www.bilibili.com/",
+                     headers={"User-Agent": _IMAGE_SEARCH_UA}, timeout=10)
+        except Exception:
+            pass
+        _BILI_SESSION = sess
+    return _BILI_SESSION
+
+
+def bili_search_video(query: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """B站搜视频，返回 [{bvid, title, seconds, author}]。"""
+    sess = _bili_session()
+    try:
+        r = sess.get("https://api.bilibili.com/x/web-interface/search/type",
+                     params={"search_type": "video", "keyword": query, "page": 1},
+                     headers={"User-Agent": _IMAGE_SEARCH_UA,
+                              "Referer": "https://www.bilibili.com/",
+                              "Accept": "application/json, text/plain, */*"},
+                     timeout=15)
+        data = r.json()
+    except Exception:
+        return []
+    if data.get("code") != 0:
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in ((data.get("data") or {}).get("result") or [])[:limit]:
+        bvid = str(item.get("bvid") or "").strip()
+        if not bvid:
+            continue
+        out.append({"bvid": bvid,
+                    "title": _strip_html(item.get("title")),
+                    "seconds": _parse_mmss(item.get("duration")),
+                    "author": str(item.get("author") or "")})
+    return out
+
+
+def bili_audio_urls(bvid: str) -> Optional[Tuple[List[str], int]]:
+    """
+    取音频流的**全部**候选地址（主地址 + 各 CDN 备用地址），返回 (urls, seconds)。
+    B站不同视频会落到不同 CDN（upos / mcdn / szbdyd 等），部分节点对直连返回 403，
+    所以要把 backupUrl 也一起带上逐个试。
+    """
+    sess = _bili_session()
+    H = {"User-Agent": _IMAGE_SEARCH_UA, "Referer": "https://www.bilibili.com/",
+         "Accept": "application/json, text/plain, */*"}
+    try:
+        v = sess.get("https://api.bilibili.com/x/web-interface/view",
+                     params={"bvid": bvid}, headers=H, timeout=15).json()
+        if v.get("code") != 0:
+            return None
+        vd = v.get("data") or {}
+        cid = vd.get("cid")
+        dur = int(vd.get("duration") or 0)
+        p = sess.get("https://api.bilibili.com/x/player/playurl",
+                     params={"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 0},
+                     headers=H, timeout=15).json()
+        if p.get("code") != 0:
+            return None
+        audios = ((p.get("data") or {}).get("dash") or {}).get("audio") or []
+        if not audios:
+            return None
+        urls: List[str] = []
+        for a in sorted(audios, key=lambda x: x.get("bandwidth") or 0, reverse=True):
+            for key in ("baseUrl", "base_url"):
+                u = a.get(key)
+                if u and u not in urls:
+                    urls.append(u)
+            for key in ("backupUrl", "backup_url"):
+                for u in (a.get(key) or []):
+                    if u and u not in urls:
+                        urls.append(u)
+        return (urls, dur) if urls else None
+    except Exception:
+        return None
+
+
+def _bili_stream_headers() -> Dict[str, str]:
+    """下载 B站 音视频流需要的头；少了 Referer 会被 CDN 拒（403）。"""
+    heads = {
+        "User-Agent": _IMAGE_SEARCH_UA,
+        "Referer": "https://www.bilibili.com/",
+        "Origin": "https://www.bilibili.com",
+        "Accept": "*/*",
+        "Range": "bytes=0-",
+    }
+    try:
+        sess = _bili_session()
+        cookie = "; ".join(f"{k}={v}" for k, v in sess.cookies.get_dict().items())
+        if cookie:
+            heads["Cookie"] = cookie
+    except Exception:
+        pass
+    return heads
+
+
+def bili_download_audio(urls: List[str]) -> Tuple[Optional[bytes], str]:
+    """
+    逐个候选地址下载，返回 (音频字节, 错误说明)。
+    每失败一个都记下主机名和状态码，方便日志里一眼看出是哪个 CDN 挂了。
+    """
+    try:
+        sess = _bili_session()
+    except Exception:
+        sess = requests.Session()
+        sess.trust_env = False
+    heads = _bili_stream_headers()
+    errors: List[str] = []
+    for url in urls[:12]:
+        try:
+            from urllib.parse import urlsplit
+            host = urlsplit(url).netloc or "?"
+        except Exception:
+            host = "?"
+        try:
+            r = sess.get(url, headers=heads, timeout=(10.0, 90.0), stream=False)
+        except Exception as e:      # noqa: BLE001
+            errors.append(f"{host} 连接失败({type(e).__name__})")
+            continue
+        if r.status_code in (200, 206) and r.content:
+            if len(r.content) < 2048:
+                errors.append(f"{host} 内容过小({len(r.content)}B)")
+                continue
+            return r.content, ""
+        errors.append(f"{host} HTTP {r.status_code}")
+    return None, "；".join(errors[:6]) or "没有可用的音频地址"
 
 
 def _normalize_image_url(url: str) -> str:
@@ -2036,7 +2297,9 @@ class SeewoBot:
         self.ai_session = requests.Session()      # 独立会话：绝不把校园 cookie 发给 DeepSeek
         self.ai_session.verify = self.verify
         self.ai_session.trust_env = bool(cfg.get("use_system_proxy", True))
-        self.self_sent: deque = deque(maxlen=60)  # (内容指纹, 时间戳)
+        self.self_sent: deque = deque(maxlen=60)
+        self._last_song_ts: float = 0.0
+        self._song_author: str = str(self.state.get("song_author") or "")  # (内容指纹, 时间戳)
         self.pending: List[Dict[str, Any]] = []
         self.raw_logged = False
         self.poll_count = 0
@@ -2455,6 +2718,20 @@ class SeewoBot:
                 name = tail[1:].strip() if tail[:1] in ("#", "＃") else ""
                 return {"action": "session", "op": op, "name": name,
                         "question": raw, "reason": f"会话存档指令({kw})"}
+        # #放歌 关键词 [#秒数] / #听歌 / #点歌 / #来首歌 / #唱首歌
+        for kw in ("放歌", "听歌", "点歌", "来首歌", "唱首歌", "唱歌", "来一首"):
+            if raw.startswith(kw):
+                tail = raw[len(kw):].strip().lstrip("：:，,、 ").strip()
+                if not tail:
+                    return {"action": "song", "query": "", "seconds": 0,
+                            "question": raw, "reason": f"放歌指令({kw})"}
+                seconds = 0
+                m = re.search(r"\s+(\d{1,3})\s*秒?$", tail)
+                if m:
+                    seconds = max(3, min(3600, int(m.group(1))))
+                    tail = tail[:m.start()].strip()
+                return {"action": "song", "query": tail, "seconds": seconds,
+                        "question": raw, "reason": f"放歌指令({kw})"}
         # #图 关键词 / #图片 关键词 / #发图 关键词 / #找图 关键词
         for kw in ("图片", "发图", "找图", "来张图", "搜图", "图"):
             if raw.startswith(kw):
@@ -2593,6 +2870,45 @@ class SeewoBot:
                                              ori_question, base, key)
         if name == "web_fetch":
             return self._deepseek_web_fetch(str(args.get("url") or ""), base, key)
+        if name == "play_song":
+            raw = args.get("queries")
+            if isinstance(raw, str):
+                raw = [raw]
+            songs: List[str] = []
+            if isinstance(raw, list):
+                for item in raw:
+                    word = str(item or "").strip()[:60]
+                    if word and word not in songs:
+                        songs.append(word)
+            if not songs:
+                fallback = str(args.get("query") or ori_question or "").strip()[:60]
+                if fallback:
+                    songs = [fallback]
+            songs = songs[:3]
+            if not songs:
+                return json.dumps({"ok": False, "error": "没有提供歌名"},
+                                  ensure_ascii=False)
+            try:
+                want_seconds = max(0, min(3600, int(args.get("seconds") or 0)))
+            except (TypeError, ValueError):
+                want_seconds = 0
+            try:
+                want_start = max(0, min(7200, int(args.get("start") or 0)))
+            except (TypeError, ValueError):
+                want_start = 0
+            status, title, dur = "fail", "", 0
+            for word in songs:
+                status, title, dur = self.send_song(word, want_seconds, want_start)
+                if status == "ok":
+                    return json.dumps({"ok": True, "query": word, "title": title,
+                                       "seconds": dur}, ensure_ascii=False)
+                if status in ("disabled", "no_ffmpeg", "cooldown"):
+                    break
+            reason = {"no_result": "没找到可放的版本", "no_ffmpeg": "缺 ffmpeg，放不了",
+                      "cooldown": "刚放过歌，等一会儿再放", "disabled": "放歌功能已关闭",
+                      "fail": "音频源出错，没放成"}.get(status, status)
+            return json.dumps({"ok": False, "tried": songs, "error": reason},
+                              ensure_ascii=False)
         if name == "send_image":
             raw = args.get("queries")
             if isinstance(raw, str):
@@ -2679,7 +2995,10 @@ class SeewoBot:
         if not web_search_on:
             max_tool_rounds = 0
         if web_search_on and max_tool_rounds > 0:
-            payload["tools"] = WEB_SEARCH_TOOLS
+            tools = list(WEB_SEARCH_TOOLS)
+            if bool(self.cfg.get("song_enabled", True)) and find_ffmpeg() is not None:
+                tools.append(PLAY_SONG_TOOL)
+            payload["tools"] = tools
 
         headers = {
             "Authorization": f"Bearer {key}",
@@ -3587,6 +3906,201 @@ class SeewoBot:
         self.log.info("「%s」的候选图都没通过审查（相关/清晰），已放弃发送", q)
         self.send_note(f"没找到合适的「{q}」图片，换个说法再试试？")
 
+    def send_song(self, query: str, seconds: int = 0,
+                  start: int = 0) -> Tuple[str, str, int]:
+        """
+        搜歌 → 下载音频 → ffmpeg 转 mp3 → 上传 → 发语音留言。
+
+        seconds=0 表示整首；seconds>0 只截这一段；start>0 从第 start 秒开始截。
+        返回 (状态, 歌名, 实际秒数)，状态：ok / no_result / no_ffmpeg / fail / disabled
+        """
+        q = str(query or "").strip()
+        if not q:
+            return "no_result", "", 0
+        if not bool(self.cfg.get("song_enabled", True)):
+            return "disabled", "", 0
+        ff = find_ffmpeg()
+        if ff is None:
+            self.log.error("找不到 ffmpeg，无法转码发歌")
+            return "no_ffmpeg", "", 0
+        try:
+            cooldown = int(self.cfg.get("song_cooldown_seconds", 120) or 0)
+        except (TypeError, ValueError):
+            cooldown = 120
+        if cooldown > 0 and self._last_song_ts:
+            left = cooldown - (time.time() - self._last_song_ts)
+            if left > 0:
+                self.log.info("放歌冷却中，还要 %.0f 秒", left)
+                return "cooldown", "", int(left)
+
+        try:
+            max_seconds = max(0, int(self.cfg.get("song_max_seconds") or 0))
+        except (TypeError, ValueError):
+            max_seconds = 360
+        try:
+            bitrate = str(self.cfg.get("song_bitrate") or "128k")
+        except Exception:
+            bitrate = "128k"
+
+        cands = bili_search_video(q, 10)
+        if not cands:
+            return "no_result", "", 0
+        prefer_list: List[str] = []
+        if bool(self.cfg.get("song_prefer_author", True)):
+            prefer_list = parse_author_list(str(self.cfg.get("song_prefer_author_name") or ""))
+            if not prefer_list and str(self._song_author or "").strip():
+                prefer_list = [str(self._song_author).strip()]
+
+        before = len(cands)
+        cands = filter_song_candidates(cands, max_seconds, prefer_list)
+        if not cands:
+            self.log.warning("放歌：%r 没有符合时长要求的结果（上限 %d 秒）", q, max_seconds)
+            return "no_result", "", 0
+        if len(cands) != before:
+            self.log.info("放歌：过滤掉 %d 个超长/过短结果（上限 %d 秒）",
+                          before - len(cands), max_seconds)
+        if prefer_list:
+            hit = sum(1 for c in cands if str(c.get("author") or "") in prefer_list)
+            if hit:
+                self.log.info("放歌：优先 UP 主 %s（命中 %d/%d）",
+                              "/".join(prefer_list), hit, before)
+
+        pick = cands[0]      # 时长已过滤，直接取排好序的第一个
+        self.log.info("放歌：%r → %s《%s》by %s（%d 秒）", q, pick["bvid"],
+                      pick["title"][:40], pick.get("author", ""), pick["seconds"])
+
+        got = bili_audio_urls(pick["bvid"])
+        if not got:
+            self.log.warning("playurl 没拿到音频轨: %s", pick["bvid"])
+            return "no_result", pick["title"], 0
+        audio_urls, duration = got
+        self.log.info("音频候选地址 %d 个，开始下载", len(audio_urls))
+
+        data, err = bili_download_audio(audio_urls)
+        if not data:
+            self.log.warning("下载音频失败（已试 %d 个地址）: %s", len(audio_urls), err)
+            return "fail", pick["title"], 0
+
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "in.m4a"
+            dst = Path(td) / "out.mp3"
+            src.write_bytes(data)
+            clip = int(seconds or self.cfg.get("song_clip_seconds") or 0)
+            offset = max(0, int(start or 0))
+            cmd = [str(ff), "-y", "-hide_banner", "-loglevel", "error"]
+            if offset > 0:
+                cmd += ["-ss", str(offset)]          # 从第 offset 秒开始
+            cmd += ["-i", str(src), "-vn", "-c:a", "libmp3lame", "-b:a", bitrate]
+            if clip > 0:
+                cmd += ["-t", str(clip)]
+            cmd.append(str(dst))
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=300,
+                                   creationflags=0x08000000 if os.name == "nt" else 0)
+            except Exception as e:      # noqa: BLE001
+                self.log.error("ffmpeg 转码异常: %s", e)
+                return "fail", pick["title"], 0
+            if r.returncode != 0 or not dst.exists():
+                self.log.error("ffmpeg 转码失败: %s", (r.stderr or b"")[:200])
+                return "fail", pick["title"], 0
+            mp3 = dst.read_bytes()
+            real_seconds = audio_duration_seconds(dst) or (clip or duration)
+
+        up = self.upload_voice(mp3)
+        if not up:
+            return "fail", pick["title"], 0
+        params = {
+            "schoolUid": self.cfg["school_uid"],
+            "classUid": self.cfg["class_uid"],
+            "senderUid": self.cfg["parent_uid"],
+            "receiverUid": self.cfg["child_uid"],
+            "senderType": str(self.cfg.get("send_as_sender_type") or "parent"),
+            "type": 3,
+            "resFileKey": up["fileKey"],
+            "resUrl": up["downloadUrl"],
+            "voiceLength": int(real_seconds or 1),
+            "appId": int(self.cfg.get("seewo_app_id", 32475)),
+        }
+        try:
+            res = self._request(ACTION_SEND, params, retries=1, timeout=(10.0, 40.0))
+        except Exception as e:      # noqa: BLE001
+            self.log.error("发送语音失败: %s", e)
+            return "fail", pick["title"], 0
+        if not is_api_success(res, self.ok_codes):
+            self._warn_api_failure("发送语音", res)
+            return "fail", pick["title"], 0
+        self._last_song_ts = time.time()
+        author = str(pick.get("author") or "").strip()
+        if author and author != self._song_author:
+            self._song_author = author
+            self.state["song_author"] = author
+            self._save_state()
+            self.log.info("记住放歌 UP 主：%s（下次优先）", author)
+        where = f"{offset}~{offset + real_seconds}s 片段" if offset or clip else "整首"
+        self.log.info("语音留言发送成功：%s（%s，%d 秒，%d KB）",
+                      pick["title"][:40], where, real_seconds, len(mp3) // 1024)
+        return "ok", pick["title"], real_seconds
+
+    def upload_voice(self, data: bytes) -> Optional[Dict[str, str]]:
+        """把 mp3 传到希沃语音存储（appId=10388），返回 {fileKey, downloadUrl}。"""
+        try:
+            import uuid
+            body = {"action": "POST_MOBILE_V1_RESOURCE_CSTORE_UPLOADPOLICY",
+                    "params": {"appId": 10388, "clientIp": "", "clientId": "",
+                               "requestId": uuid.uuid4().hex}}
+            pol = self._request("POST_MOBILE_V1_RESOURCE_CSTORE_UPLOADPOLICY", body["params"],
+                                retries=1, timeout=(10.0, 30.0))
+            payload = unwrap_payload(pol)
+            lst = ((payload.get("data") or {}).get("policyList") or [])
+            if not lst:
+                self.log.error("语音上传策略为空: %s", short_json(payload, 300))
+                return None
+            pol0 = lst[0]
+            url = pol0["uploadUrl"]
+            fields = {f["key"]: f["value"] for f in pol0.get("formFields") or []}
+            sess = requests.Session()
+            sess.trust_env = bool(self.cfg.get("use_system_proxy", True))
+            r = sess.post(url, data=fields,
+                          files={"file": ("voice.mp3", data, "audio/mpeg")},
+                          timeout=(15.0, 180.0),
+                          headers={"User-Agent": _IMAGE_SEARCH_UA})
+            if r.status_code != 200:
+                self.log.error("语音上传失败 HTTP %d: %s", r.status_code, r.text[:200])
+                return None
+            got = (r.json() or {}).get("data") or {}
+            if not got.get("fileKey"):
+                self.log.error("语音上传返回异常: %s", short_json(r.json(), 300))
+                return None
+            return {"fileKey": got["fileKey"], "downloadUrl": got["downloadUrl"]}
+        except Exception as e:      # noqa: BLE001
+            self.log.error("上传语音异常: %s", e)
+            return None
+
+    def _handle_song_request(self, query: str, seconds: int = 0) -> None:
+        """#放歌 歌名 [#秒数]"""
+        q = str(query or "").strip()
+        if not q:
+            self.send_note("想听什么歌？说个歌名喵～")
+            return
+        status, title, dur = self.send_song(q, seconds)
+        if status == "ok":
+            mm, ss = divmod(int(dur), 60)
+            self.send_note(f"给你放了《{title[:30]}》，{mm}:{ss:02d}" if duration_fmt_ok(dur)
+                           else f"给你放了《{title[:30]}》")
+            return
+        if status == "disabled":
+            self.log.info("放歌功能已关闭")
+            return
+        if status == "no_ffmpeg":
+            self.send_note("我这边缺 ffmpeg，暂时转不了音频…")
+            return
+        if status == "no_result":
+            self.send_note(f"没找到《{q}》能放的版本，换个歌名试试？")
+            return
+        self.send_note(f"《{q}》没放成功，可能是音频源的问题，等下再试？")
+
     def _handle_persona_switch(self, target_mode: str) -> None:
         cur = str(self.cfg.get("persona_mode") or "catgirl").strip().lower()
         if target_mode == "toggle":
@@ -3696,6 +4210,10 @@ class SeewoBot:
                 return
             if plan.get("action") == "image":
                 self._handle_image_request(str(plan.get("query") or ""))
+                return
+            if plan.get("action") == "song":
+                self._handle_song_request(str(plan.get("query") or ""),
+                                          int(plan.get("seconds") or 0))
                 return
             if plan.get("action") == "session":
                 self._handle_session_command(str(plan.get("op") or ""),
@@ -4225,6 +4743,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="拉取一次留言，把原始 JSON 写到 dump_raw.json 并打印解析结果")
     p.add_argument("--ai", metavar="TEXT", help="只调用 AI 生成回复，不发送")
     p.add_argument("--send", metavar="TEXT", help="直接发送一条留言（手动测试发送通道）")
+    p.add_argument("--play-song", metavar="NAME", dest="play_song",
+                   help="手动放一首歌（B站搜歌 → 转 mp3 → 发语音留言，测试用）")
     p.add_argument("--demo", action="store_true",
                    help="端到端演示：模拟一条学校留言，走完 触发→AI→发送→同步（会真发一条）")
     p.add_argument("--demo-text", metavar="TEXT", help="配合 --demo，自定义模拟来信内容")
@@ -4660,6 +5180,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.send:
         status = bot.send_note(args.send)
         print(f"发送结果: {status}（详见 run.log）")
+        return 0 if status == "ok" else 1
+
+    if args.play_song:
+        want = args.play_song.strip()
+        secs = 0
+        m = re.search(r"\s+(\d{1,4})\s*秒?$", want)
+        if m:
+            secs = int(m.group(1))
+            want = want[:m.start()].strip()
+        print(f"放歌：{want!r}" + (f"（只发前 {secs} 秒）" if secs else "（整首）"))
+        status, title, dur = bot.send_song(want, secs)
+        print(f"结果: {status}｜歌名={title[:40]!r}｜时长={dur}s")
         return 0 if status == "ok" else 1
 
     if args.demo:
