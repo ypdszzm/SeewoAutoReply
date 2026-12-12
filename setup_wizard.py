@@ -37,7 +37,7 @@ COPY_FILES = [
     EXE_NAME, "SeewoConfig.exe", "SeewoStudentSender.exe", "config.json",
     "Setsuna-Chinese.md", "deploy.bat", "stop.bat", "强关.bat", "更新cookie.bat",
     "学生端发消息.bat", "学生端监听.bat", "添加账号.bat", "说明.txt",
-    "ffmpeg.exe",
+    "ffmpeg.exe", "B站登录.exe", "B站登录.bat",
 ]
 
 
@@ -184,8 +184,19 @@ class Wizard:
 
         self.lbl_src = ttk.Label(f, text=f"安装包位置：{self.src}", foreground="#777")
         self.lbl_src.pack(anchor="w", pady=(6, 0))
-        if not (self.src / EXE_NAME).exists():
-            ttk.Label(f, text=f"[!] 当前目录找不到 {EXE_NAME}，请先完整解压压缩包",
+        # 单文件包：安装文件就在 exe 自己肚子里，这种情况也算正常
+        has_local = (self.src / EXE_NAME).exists()
+        embedded = False
+        if not has_local:
+            try:
+                embedded = read_embedded_payload() is not None
+            except Exception:
+                embedded = False
+        if embedded:
+            ttk.Label(f, text="[✓] 安装文件已内置在本程序里，点「下一步」即可",
+                      foreground="#080").pack(anchor="w", pady=(6, 0))
+        elif not has_local:
+            ttk.Label(f, text=f"[!] 当前目录找不到 {EXE_NAME}，安装包可能不完整",
                       foreground="#b00").pack(anchor="w", pady=(6, 0))
 
     def pick_dir(self) -> None:

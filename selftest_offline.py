@@ -482,6 +482,8 @@ with tempfile.TemporaryDirectory() as td:
     # 切到普通模式且关闭时间注入时，完全不发 system 消息
     bot.cfg["persona_mode"] = "normal"
     bot.cfg["inject_time"] = False
+    bot.cfg["agent_shell_enabled"] = False      # 关掉工具，避免安全规则混进 system 消息
+    bot.cfg["agent_file_enabled"] = False
     bot.ask_ai("纯透传测试")
     msgs_plain = captured["payload"]["messages"]
     check("普通模式+关时间注入时不发 system 消息",
@@ -822,6 +824,244 @@ with tempfile.TemporaryDirectory() as td:
         M.search_image_candidates = _orig_search
     close_logs()
 
+
+
+print("== 冒烟：agent 工具（提醒/待办/命令/文件）==")
+with tempfile.TemporaryDirectory() as td:
+    base3 = Path(td)
+    cfg3 = M.load_config(base3)
+    logger3 = M.setup_logging(base3, cfg3)
+    bot3 = M.SeewoBot(cfg3, base3, logger3)
+    fired = []
+    bot3.send_note = lambda text: (fired.append(text) or "ok")
+
+    def _tool(name, args=None):
+        tc = {"function": {"name": name,
+                           "arguments": json.dumps(args or {}, ensure_ascii=False)}}
+        return json.loads(bot3._execute_tool_call(
+            tc, "测试", "https://api.deepseek.com", "sk-x"))
+
+    rc = _tool("run_command", {"command": "echo agent-ok"})
+    check("命令能跑", rc.get("code") == 0 and "agent-ok" in (rc.get("stdout") or ""), rc)
+    fp = base3 / "smoke.txt"
+    check("文件能写", _tool("write_file", {"path": str(fp), "content": "hi"}).get("ok"))
+    check("文件能读", _tool("read_file", {"path": str(fp)}).get("content") == "hi")
+    check("文件能删", _tool("delete_file", {"path": str(fp)}).get("ok"))
+
+    check("审计日志已写", (base3 / "agent.log").exists())
+    close_logs()
+
+
+print("== 冒烟：GUI 操控 ==")
+with tempfile.TemporaryDirectory() as td:
+    base4 = Path(td)
+    cfg4 = M.load_config(base4)
+    cfg4["agent_gui_enabled"] = True
+    logger4 = M.setup_logging(base4, cfg4)
+    bot4 = M.SeewoBot(cfg4, base4, logger4)
+    shot = bot4.capture_screen()
+    check("截屏能拿到文件", bool(shot.get("ok")) and Path(shot.get("path", "")).exists(), shot)
+    check("截屏有尺寸信息", bool(shot.get("size")))
+    check("点击返回 ok", bot4.click_at(10, 10, "left").get("ok"))
+    check("关闭后受开关控制", (cfg4.__setitem__("agent_gui_enabled", False),
+                              bot4.click_at(10, 10).get("ok") == False)[1])
+    close_logs()
+
+print("== 冒烟：动图分段计划 ==")
+check("默认只发 1 段", M.plan_gif_segments(10, 3, 1) == [(10, 3)])
+check("3 段依次接上", M.plan_gif_segments(5, 3, 3) == [(5, 3), (8, 3), (11, 3)])
+check("段数被上限截住", len(M.plan_gif_segments(0, 3, 99, max_segments=3)) == 3)
+check("超过片尾的段被砍掉",
+      M.plan_gif_segments(0, 5, 3, duration=10) == [(0, 5), (5, 5)])
+check("起点已在片尾外仍给一段（别返回空）",
+      M.plan_gif_segments(100, 3, 2, duration=50) == [(100, 3)])
+check("负数/0 段数当 1 段", M.plan_gif_segments(0, 3, 0) == [(0, 3)])
+check("段时长至少 1 秒", M.plan_gif_segments(0, 0, 1) == [(0, 1)])
+_import = __import__("inspect")
+check("send_gif 接受 segments 参数",
+      "segments" in _import.signature(M.SeewoBot.send_gif).parameters)
+check("send_gif 接受 whole 参数",
+      "whole" in _import.signature(M.SeewoBot.send_gif).parameters)
+check("配置里有 gif_max_segments", "gif_max_segments" in M.DEFAULT_CONFIG)
+check("最长能切 60 秒", M.DEFAULT_CONFIG.get("gif_max_seconds") == 60)
+check("整段发送最多 8 条", M.DEFAULT_CONFIG.get("gif_max_segments") == 8)
+
+_b3 = M.gif_budget_bytes(3, 3 * 1024 * 1024, 350 * 1024, 24 * 1024 * 1024)
+_b10 = M.gif_budget_bytes(10, 3 * 1024 * 1024, 350 * 1024, 24 * 1024 * 1024)
+_b60 = M.gif_budget_bytes(60, 3 * 1024 * 1024, 350 * 1024, 24 * 1024 * 1024)
+check("3 秒仍是 3MB 预算", _b3 == 3 * 1024 * 1024, _b3)
+check("10 秒放宽到 3.5MB", _b10 == 10 * 350 * 1024, _b10)
+check("60 秒给到 21MB", _b60 == 60 * 350 * 1024, _b60)
+check("超长也不破硬顶",
+      M.gif_budget_bytes(600, 3 * 1024 * 1024, 350 * 1024, 24 * 1024 * 1024)
+      == 24 * 1024 * 1024)
+check("硬顶比基础值小时不返 0",
+      M.gif_budget_bytes(60, 5 * 1024 * 1024, 0, 1024) == 5 * 1024 * 1024)
+
+print("== 冒烟：镜像测速排序 ==")
+check("空列表不炸", M.rank_stream_urls([]) == [])
+check("单地址直接返回（不测速）", M.rank_stream_urls(["a"]) == ["a"])
+_speeds = {"slow": 30.0, "fast": 500.0, "dead": 0.0}
+_orig_probe = M._probe_stream_speed
+M._probe_stream_speed = lambda u, want=0, timeout=0: _speeds.get(u, 0.0)
+try:
+    check("快的排前面、测不出的垫底",
+          M.rank_stream_urls(["slow", "dead", "fast"]) == ["fast", "slow", "dead"])
+finally:
+    M._probe_stream_speed = _orig_probe
+check("动图取流前会排序", "rank_stream_urls" in __import__("inspect").getsource(
+    M.SeewoBot.make_gif))
+
+print("== 冒烟：B站 函数完整性 ==")
+_need = ("bili_search_video", "bili_video_urls", "bili_audio_urls", "bili_download_audio",
+         "extract_bvid", "extract_page", "build_cover_grid", "_bili_session",
+         "bili_cookie", "set_bili_cookie")
+_missing = [n for n in _need if not hasattr(M, n)]
+check("B站 函数齐全", not _missing, _missing)
+
+
+print("== 冒烟：seewo_gif 纯函数 ==")
+import seewo_gif as SG
+
+_plan = SG.plan_variants(480, 12, 4)
+check("档位首项就是请求值", _plan[0] == (480, 12, 4), _plan)
+check("档位逐档变小", all(_plan[i][0] >= _plan[i+1][0] for i in range(len(_plan)-1)), _plan)
+check("档位不低于下限", all(w >= 240 and f >= 8 and sec >= 2 for w, f, sec in _plan), _plan)
+check("档位去重", len(_plan) == len(set(_plan)), _plan)
+
+_lay = SG.grid_layout(5, cols=3, cell_w=320, cell_h=180)
+check("九宫格坐标正确", _lay[0] == (0, 0) and _lay[1] == (320, 0) and _lay[3] == (0, 180), _lay)
+
+_fake = {"data": {"dash": {"video": [
+    {"height": 1080, "baseUrl": "u1080", "backupUrl": ["b1080"]},
+    {"height": 480, "baseUrl": "u480", "backupUrl": ["b480"]},
+    {"height": 360, "baseUrl": "u360", "backupUrl": []},
+]}}}
+_pick = SG.pick_video_streams(_fake, max_height=480)
+check("选流优先 ≤480 且带备用", _pick[:2] == ["u480", "b480"], _pick)
+check("没有合适的就退回任意", SG.pick_video_streams(_fake, max_height=200)[0] == "u1080")
+
+_aud = {"data": {"dash": {"audio": [
+    {"bandwidth": 65000, "baseUrl": "a64"},
+    {"bandwidth": 209000, "baseUrl": "a209", "backupUrl": ["b209"]},
+]}}}
+_au = SG.pick_audio_streams(_aud)
+check("音频按码率从高到低", _au[0] == "a209" and "a64" in _au, _au)
+
+_filt = SG.stack_filter(3, cols=3, cell_w=320, cell_h=180, font="")
+check("拼图 filter 含 xstack", "xstack=inputs=3" in _filt and "0_0|320_0|640_0" in _filt)
+
+# 真 ffmpeg：纯色图拼一张
+if M.find_ffmpeg():
+    import subprocess, tempfile
+    with tempfile.TemporaryDirectory() as td:
+        imgs = []
+        for color in ("red", "green", "blue"):
+            fp = Path(td) / f"{color}.png"
+            subprocess.run([str(M.find_ffmpeg()), "-y", "-hide_banner", "-loglevel", "error",
+                            "-f", "lavfi", "-i", f"color=c={color}:s=160x90:d=1",
+                            "-frames:v", "1", str(fp)],
+                           creationflags=0x08000000, timeout=30)
+            imgs.append(fp.read_bytes())
+        out = Path(td) / "grid.jpg"
+        ok, err = SG.stack_images(str(M.find_ffmpeg()), imgs, out, cols=3)
+        check("真实拼图成功", ok and out.exists() and out.stat().st_size > 1000, err)
+else:
+    print("  （没有 ffmpeg，跳过拼图实测）")
+
+print("== 冒烟：GIF 预算与分段 ==")
+_b = M.gif_budget_bytes(3, 3 * 1024 * 1024, 350 * 1024, 24 * 1024 * 1024)
+check("短片走固定上限", _b == 3 * 1024 * 1024, _b)
+_b2 = M.gif_budget_bytes(40, 3 * 1024 * 1024, 350 * 1024, 24 * 1024 * 1024)
+check("长片按时长放宽", _b2 > 3 * 1024 * 1024, _b2)
+check("不超过硬顶", M.gif_budget_bytes(999, 3 * 1024 * 1024, 350 * 1024, 5 * 1024 * 1024) == 5 * 1024 * 1024)
+
+_plan = M.plan_gif_segments(0, 3, 4, max_segments=5)
+check("多段按顺序排", _plan == [(0, 3), (3, 3), (6, 3), (9, 3)], _plan)
+check("段数受上限约束", len(M.plan_gif_segments(0, 3, 9, max_segments=2)) == 2)
+check("起点超过片尾的段被砍",
+      M.plan_gif_segments(0, 3, 5, max_segments=5, duration=6) == [(0, 3), (3, 3)],
+      M.plan_gif_segments(0, 3, 5, max_segments=5, duration=6))
+check("至少返回一段", M.plan_gif_segments(0, 3, 0, max_segments=5) == [(0, 3)])
+
+print("== 冒烟：workspace 清理 ==")
+with tempfile.TemporaryDirectory() as td:
+    base5 = Path(td)
+    cfg5 = M.load_config(base5)
+    logger5 = M.setup_logging(base5, cfg5)
+    bot5 = M.SeewoBot(cfg5, base5, logger5)
+    ws = bot5.gui_workspace()
+    for i in range(25):
+        f = ws / f"screen_{i:02d}.png"
+        f.write_bytes(b"x")
+        import os as _os
+        _os.utime(f, (1_700_000_000 + i, 1_700_000_000 + i))
+    removed = bot5.prune_workspace(keep=20)
+    left = len(list(ws.glob("*.png")))
+    check("清理到只剩 20 个", removed == 5 and left == 20, f"removed={removed} left={left}")
+    check("保留的是最新的", (ws / "screen_24.png").exists() and not (ws / "screen_00.png").exists())
+    close_logs()
+
+print("== 冒烟：整段视频分段倍速 ==")
+_sp, _cov, _pl, _n = M.fast_gif_plan(30, 11, 8, 10)
+check("短片 1 倍速不凑满", _sp == 1.0 and _n == 3, f"{_sp}x {_n}条")
+
+_sp, _cov, _pl, _n = M.fast_gif_plan(88, 11, 8, 10)
+check("88 秒刚好 8 条 1 倍速", _sp == 1.0 and _n == 8 and _cov == 88, f"{_sp}x {_n}条")
+
+_sp, _cov, _pl, _n = M.fast_gif_plan(300, 11, 8, 10)
+check("5 分钟自动提速到 8 条", _n == 8 and abs(_sp - 3.41) < 0.05, f"{_sp}x {_n}条")
+check("5 分钟完整覆盖", _cov == 300, _cov)
+
+_sp, _cov, _pl, _n = M.fast_gif_plan(1800, 11, 8, 10)
+check("30 分钟封顶 10 倍速", _sp == 10.0, _sp)
+check("30 分钟只覆盖前 880 秒", _cov == 880 and _n == 8, f"{_cov}s {_n}条")
+
+_gap_ok = all(_pl[i][0] + _pl[i][1] == _pl[i + 1][0] for i in range(len(_pl) - 1))
+check("分段首尾相接无空隙", _gap_ok, _pl[:3])
+check("分段不重叠", len({p[0] for p in _pl}) == len(_pl))
+
+print("== 冒烟：AI 能力档位 ==")
+_base = dict(M.DEFAULT_CONFIG)
+_off = M.build_tools(dict(_base, agent_mode="off"), True)
+check("off 一个工具都不挂", _off == [], len(_off))
+_basic = [x["function"]["name"] for x in M.build_tools(dict(_base, agent_mode="basic"), True)]
+check("basic 只有聊天相关", set(_basic) == {"web_search", "web_fetch", "send_image",
+                                          "play_song", "gif_search", "send_gif"}, _basic)
+_full = [x["function"]["name"] for x in M.build_tools(dict(_base, agent_mode="full"), True)]
+check("full 含命令与屏幕", "run_command" in _full and "look_screen" in _full, len(_full))
+check("乱写的档位按 full 处理",
+      len(M.build_tools(dict(_base, agent_mode="乱写"), True)) == len(_full))
+check("basic 不含危险工具", not ({"run_command", "write_file", "click"} & set(_basic)), _basic)
+_no_ff = [x["function"]["name"] for x in M.build_tools(dict(_base, agent_mode="full"), False)]
+check("没有 ffmpeg 就不挂放歌/动图",
+      "play_song" not in _no_ff and "send_gif" not in _no_ff, _no_ff)
+
+print("== 冒烟：wbi 签名与首页推荐映射 ==")
+_img = "7cd084941338484aae1ad9425b84077c"
+_sub = "4932caff0ff746eab6f01bf08b70ac45"
+_mix = M.wbi_mixin_key(_img, _sub)
+check("mixin key 长度 32", len(_mix) == 32, len(_mix))
+check("key 不完整时返回空", M.wbi_mixin_key("abc", "def") == "")
+_signed = M.wbi_sign({"z": "1", "a": 2, "bad": "x!'()*y"}, _mix, ts=1700000000)
+check("签名带 wts 与 w_rid", _signed.get("wts") == "1700000000"
+      and len(_signed.get("w_rid") or "") == 32, _signed)
+check("过滤非法字符", "bad" in _signed and _signed["bad"] == "xy", _signed.get("bad"))
+_signed2 = M.wbi_sign({"z": "1", "a": 2, "bad": "x!'()*y"}, _mix, ts=1700000000)
+check("签名可复现", _signed == _signed2)
+
+_raw = [
+    {"bvid": "BV1xx411c7mD", "title": "<em>标题</em>", "duration": 95,
+     "pic": "//i0.hdslb.com/a.jpg", "owner": {"name": "某UP"}},
+    {"bvid": "", "title": "无 bvid", "duration": 1},
+    {"bvid": "BV1yy411c7mD", "title": "第二条", "duration": 200,
+     "pic": "http://i1.hdslb.com/b.jpg", "owner": {"name": "二号"}},
+]
+_mapped = M.map_feed_items(_raw, limit=5)
+check("映射跳过无 bvid", len(_mapped) == 2, len(_mapped))
+check("补全封面协议", _mapped[0]["cover"].startswith("https://"), _mapped[0]["cover"])
+check("去 HTML 标签", _mapped[0]["title"] == "标题", _mapped[0]["title"])
+check("带出 UP 主与时长", _mapped[1]["author"] == "二号" and _mapped[1]["seconds"] == 200)
 
 print(f"结果: {ok_cnt} 通过, {fail_cnt} 失败")
 sys.exit(1 if fail_cnt else 0)

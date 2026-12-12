@@ -1,6 +1,6 @@
 {
   "_说明": "希沃云班自动回复配置文件。保存后约一个轮询周期内自动生效，无需重启。cookie 过期时（日志出现登录态失效告警）重新抓包替换 cookie 即可。",
-  "_版本": "1.2.3",
+  "_版本": "1.2.4",
   "cookie": "（把抓包得到的整串 cookie 粘到这里，或用 --set-cookie 自动写入）",
   "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF WindowsWechat(0x63090a13) UnifiedPCWindowsWechat(0xf254200c) XWEB/26073",
   "referer": "https://servicewechat.com/wx8fdf1039b3280099/78/page-frame.html",
@@ -94,5 +94,6 @@
   "song_bitrate": "128k",
   "song_cooldown_seconds": 0,
   "song_prefer_author": true,
-  "song_prefer_author_name": ""
+  "song_prefer_author_name": "",
+  "agent_mode": "basic"
 }

@@ -177,6 +177,7 @@ def apply_form(cfg: dict, form: dict) -> dict:
     out["deepseek_model"] = str(form.get("model") or "deepseek-flash").strip()
     out["deepseek_thinking"] = str(form.get("thinking") or "medium").strip()
     out["use_system_proxy"] = bool(form.get("use_proxy"))
+    out["bili_cookie"] = str(form.get("bili_cookie") or "").strip()
     out["song_prefer_author"] = bool(form.get("song_prefer"))
     out["song_prefer_author_name"] = str(form.get("song_author") or "").strip()
     out["song_cooldown_seconds"] = 0      # 默认不限制，需要时可手改 config.json
@@ -184,6 +185,15 @@ def apply_form(cfg: dict, form: dict) -> dict:
         out["song_max_seconds"] = max(0, int(str(form.get("song_max") or "360")))
     except ValueError:
         out["song_max_seconds"] = 360
+    mode = str(form.get("agent_mode") or "full").strip().lower()
+    out["agent_mode"] = mode if mode in ("off", "basic", "full") else "full"
+    out["agent_shell_enabled"] = bool(form.get("agent_shell"))
+    out["agent_file_enabled"] = bool(form.get("agent_file"))
+    out["agent_gui_enabled"] = bool(form.get("agent_gui"))
+    try:
+        out["agent_shell_timeout"] = max(5, min(600, int(str(form.get("agent_timeout") or "60"))))
+    except ValueError:
+        out["agent_shell_timeout"] = 60
     out["tavily_api_key"] = str(form.get("tavily_key") or "").strip()
     return out
 
@@ -448,6 +458,26 @@ class App:
         ttk.Checkbutton(row4, text="走系统代理（本机开了 Clash 等才勾）",
                         variable=self.var_proxy).pack(side="left")
 
+        # ---- B站 账号 ----
+        f4c = ttk.LabelFrame(main, text=" 4c. B站 登录态（可选，填了搜索结果更贴近你的口味） ")
+        f4c.pack(fill="x", **pad)
+        row4c = ttk.Frame(f4c)
+        row4c.pack(fill="x", padx=8, pady=8)
+        ttk.Label(row4c, text="Cookie").pack(side="left")
+        self.ent_bili = ttk.Entry(row4c, show="*")
+        self.ent_bili.pack(side="left", padx=(4, 6), fill="x", expand=True)
+        self.var_show_bili = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row4c, text="显示", variable=self.var_show_bili,
+                        command=lambda: self.ent_bili.configure(
+                            show="" if self.var_show_bili.get() else "*")).pack(side="left")
+        ttk.Button(row4c, text="从剪贴板粘贴",
+                   command=lambda: self.paste_into(self.ent_bili)).pack(side="left", padx=(6, 0))
+        ttk.Button(row4c, text="扫码登录",
+                   command=self.scan_login_bili).pack(side="left", padx=(6, 0))
+        ttk.Label(f4c, text="浏览器 F12 → Application → Cookies → bilibili.com → 复制 SESSDATA 的值，"
+                            "填成 SESSDATA=xxx 即可（也可以整串粘）",
+                  foreground="#666").pack(anchor="w", padx=8, pady=(0, 8))
+
         # ---- 放歌 ----
         f5 = ttk.LabelFrame(main, text=" 4b. 放歌（B站搜歌 → 语音留言） ")
         f5.pack(fill="x", **pad)
@@ -466,6 +496,38 @@ class App:
         self.var_song_max = tk.StringVar(value="360")
         ttk.Entry(row5b, textvariable=self.var_song_max, width=8).pack(side="left", padx=(4, 6))
         ttk.Label(row5b, text="默认 360，滤掉循环歌单；0=不限").pack(side="left")
+
+        # ---- AI 工具 ----
+        f6 = ttk.LabelFrame(main, text=" 5. AI 工具（模型能自己决定用这些） ")
+        f6.pack(fill="x", **pad)
+        row6a = ttk.Frame(f6)
+        row6a.pack(fill="x", padx=8, pady=(8, 2))
+        ttk.Label(row6a, text="能力档位").pack(side="left")
+        self.var_agent_mode = tk.StringVar(value="full")
+        for text, val in (("只聊天（无工具）", "off"),
+                          ("基础（联网/发图/放歌/动图）", "basic"),
+                          ("完整（含命令/文件/屏幕）", "full")):
+            ttk.Radiobutton(row6a, text=text, value=val,
+                            variable=self.var_agent_mode).pack(side="left", padx=(10, 0))
+
+        row6 = ttk.Frame(f6)
+        row6.pack(fill="x", padx=8, pady=(6, 2))
+        self.var_agent_shell = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row6, text="执行命令（run_command）",
+                        variable=self.var_agent_shell).pack(side="left")
+        self.var_agent_file = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row6, text="读写文件", variable=self.var_agent_file).pack(side="left", padx=(14, 0))
+        self.var_agent_gui = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row6, text="屏幕操控（看屏/点击/打字）",
+                        variable=self.var_agent_gui).pack(side="left", padx=(14, 0))
+
+        row6b = ttk.Frame(f6)
+        row6b.pack(fill="x", padx=8, pady=(2, 8))
+        ttk.Label(row6b, text="命令超时（秒）").pack(side="left")
+        self.var_agent_timeout = tk.StringVar(value="60")
+        ttk.Entry(row6b, textvariable=self.var_agent_timeout, width=8).pack(side="left", padx=(4, 6))
+        ttk.Label(row6b, text="执行命令的最大等待时间（5~600）",
+                  foreground="#666").pack(side="left")
 
         # ---- buttons ----
         fbtns = ttk.Frame(main)
@@ -606,9 +668,15 @@ class App:
         self.var_model.set(str(cfg.get("deepseek_model") or "deepseek-flash"))
         self.var_thinking.set(str(cfg.get("deepseek_thinking") or "medium"))
         self.var_proxy.set(bool(cfg.get("use_system_proxy", False)))
+        self.ent_bili.insert(0, str(cfg.get("bili_cookie") or ""))
         self.var_song_prefer.set(bool(cfg.get("song_prefer_author", True)))
         self.ent_song_author.insert(0, str(cfg.get("song_prefer_author_name") or ""))
         self.var_song_max.set(str(cfg.get("song_max_seconds", 360)))
+        self.var_agent_mode.set(str(cfg.get("agent_mode") or "full"))
+        self.var_agent_shell.set(bool(cfg.get("agent_shell_enabled", True)))
+        self.var_agent_file.set(bool(cfg.get("agent_file_enabled", True)))
+        self.var_agent_gui.set(bool(cfg.get("agent_gui_enabled", True)))
+        self.var_agent_timeout.set(str(cfg.get("agent_shell_timeout", 60)))
 
     def collect(self) -> dict:
         form = {
@@ -618,9 +686,15 @@ class App:
             "model": self.var_model.get(),
             "thinking": self.var_thinking.get(),
             "use_proxy": self.var_proxy.get(),
+            "bili_cookie": self.ent_bili.get().strip(),
             "song_prefer": self.var_song_prefer.get(),
             "song_author": self.ent_song_author.get().strip(),
             "song_max": self.var_song_max.get().strip(),
+            "agent_mode": self.var_agent_mode.get(),
+            "agent_shell": self.var_agent_shell.get(),
+            "agent_file": self.var_agent_file.get(),
+            "agent_gui": self.var_agent_gui.get(),
+            "agent_timeout": self.var_agent_timeout.get().strip(),
         }
         for k, ent in self.ents.items():
             form[k] = ent.get().strip()
@@ -683,6 +757,29 @@ class App:
                      + "（换另一条请求试试：必须是「读取留言」或「发送留言」那两条）")
         else:
             self.log("五个都齐了，点「保存并检测」验证一下")
+
+    def scan_login_bili(self) -> None:
+        """弹 B站 扫码登录窗；成功后把 cookie 填进 4c 并保存。"""
+        if self.preview:
+            messagebox.showinfo("预览版", "预览版不能真的扫码登录。")
+            return
+        try:
+            import bili_login
+        except Exception as e:      # noqa: BLE001
+            messagebox.showerror("打不开", f"缺少扫码组件：{e}")
+            return
+
+        def done(cookie: str) -> None:
+            self.ent_bili.delete(0, "end")
+            self.ent_bili.insert(0, cookie)
+            self.log("B站 登录成功，cookie 已填入（记得点保存）")
+            if self.save(quiet=True):
+                self.log("已保存到 config.json")
+
+        try:
+            bili_login.LoginDialog(parent=self.root, on_success=done)
+        except Exception as e:      # noqa: BLE001
+            messagebox.showerror("打开失败", str(e))
 
     def save(self, quiet: bool = False) -> bool:
         if self.preview:
